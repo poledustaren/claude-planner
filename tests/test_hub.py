@@ -221,6 +221,83 @@ class HubEvents(ProjectCase):
         self.assertFalse(hub.notify({"title": "x", "status": "active", "items": []}))
         self.assertEqual(len(self.runner.got), 1)
 
+    def test_details_phase_verify_review_docs_and_external_ended(self):
+        # 1. scout (без пунктов со скаутами) через _details и snapshot
+        self.assertEqual(hub._details({"goal": "", "next": "", "updatedAt": "", "status": "active",
+                                       "items": [], "jobs": [], "scouts": [{"id": "s1"}]})["phase"], "scout")
+
+        # 2. plan -> execute -> review -> docs -> done + verify, review, docs
+        flow.init(self.dir, "План фаз", "всё проверено",
+                  [item(), {"title": "Без проверки", "acceptance": "готово", "light": "debug"}],
+                  review=True, docs=True)
+        details = self.last()["details"]
+        self.assertEqual(details["phase"], "plan")
+        self.assertEqual(details["items"][0]["verify"], ["test -f out.txt"])
+        self.assertEqual(details["items"][1]["verify"], [])
+        self.assertEqual(details["review"]["status"], "pending")
+        self.assertNotIn("docs", details)
+
+        self.write("out.txt", "ok")
+        flow.run(self.dir, wait=False)
+        self.assertEqual(self.last()["details"]["phase"], "execute")
+
+        flow.verify(self.dir, note="отлажено и проверено вручную")
+        self.assertEqual(self.last()["details"]["phase"], "review")
+
+        rev_job = {"id": "rev-120000-abcd", "root": self.dir, "kind": "review", "tier": "review",
+                   "item_id": None, "status": "DONE", "started": time.time() - 5, "ended": time.time(),
+                   "model": "sonnet", "prompt": "review", "reason": ""}
+        workers.write_job(rev_job)
+        core.atomic_write(workers.stream_path(self.dir, rev_job["id"]),
+                          json.dumps({"type": "result", "result": "Приёмка: найдена проблема"}) + "\n")
+        with core.locked(self.dir):
+            plan = core.load(self.dir)
+            plan["review"] = {
+                "rounds": [{"n": 1, "ts": core.now(), "job": rev_job["id"], "verdict": "rejected",
+                            "issues": [{"severity": "blocker", "item_id": "1", "file": "out.txt",
+                                        "line": 1, "problem": "криво", "fix": "поправить"}]}]
+            }
+            core.save(self.dir, plan)
+        snap = flow.snapshot(self.dir)
+        ev = hub.event(core.load(self.dir), snap)["details"]
+        self.assertEqual(ev["phase"], "review")
+        self.assertEqual(ev["review"]["status"], "rejected")
+        self.assertEqual(ev["review"]["verdict"], "rejected")
+        self.assertEqual((ev["review"]["tier"], ev["review"]["model"], ev["review"]["attempts"]),
+                         ("review", "sonnet", 1))
+        self.assertEqual(ev["review"]["summary"], "Приёмка: найдена проблема")
+        self.assertEqual(ev["review"]["issues"][0]["problem"], "криво")
+
+        with core.locked(self.dir):
+            plan = core.load(self.dir)
+            plan["review"]["rounds"].append(
+                {"n": 2, "ts": core.now(), "job": rev_job["id"], "verdict": "approved", "issues": []}
+            )
+            plan["review"]["approved_at"] = core.now()
+            core.save(self.dir, plan)
+        ev = hub.event(core.load(self.dir), flow.snapshot(self.dir))["details"]
+        self.assertEqual(ev["phase"], "docs")
+        self.assertEqual(ev["review"]["status"], "approved")
+        self.assertEqual(ev["review"]["attempts"], 2)
+
+        core.record_publication(self.dir, {"title": "Архитектура хаба", "url": "https://wiki.test/doc/1"})
+        ev = hub.event(core.load(self.dir), flow.snapshot(self.dir))["details"]
+        self.assertEqual(len(ev["docs"]), 1)
+        self.assertEqual((ev["docs"][0]["title"], ev["docs"][0]["url"]),
+                         ("Архитектура хаба", "https://wiki.test/doc/1"))
+        self.assertTrue(ev["docs"][0]["updatedAt"])
+
+        flow.finish(self.dir, "оба пункта закрыты, файл и документация проверены")
+        self.assertEqual(self.last()["details"]["phase"], "done")
+
+        # 3. _external при status == 'finished'
+        self.outside_hub()
+        fin_plan = core.load(self.dir)
+        fin_plan["status"] = "finished"
+        self.assertEqual(hub.event(fin_plan)["external"]["phase"], "ended")
+        self.assertEqual(hub.event(fin_plan, phase="idle")["external"]["phase"], "ended")
+        self.assertEqual(hub.event(fin_plan, phase="busy")["external"]["phase"], "busy")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -722,6 +722,70 @@ def _scout(job: dict) -> dict:
     return out
 
 
+def _phase(plan: dict, jobs: list, scouts: list) -> str:
+    """Фаза процесса для панели хаба: scout | plan | execute | review | docs | done."""
+    status = plan.get("status")
+    if status == "finished":
+        return "done"
+    if status == "docs_pending":
+        return "docs"
+    if status == "review_pending":
+        return "review"
+    items = plan.get("items") or []
+    if not items and scouts:
+        return "scout"
+    if jobs or any(i.get("status") not in (None, "", "todo") or i.get("evidence") for i in items):
+        return "execute"
+    return "plan"
+
+
+def _review_info(plan: dict, listed: list) -> dict | None:
+    """Сводка приёмки ОТК по plan['review'] и телеметрии воркера."""
+    rev = plan.get("review") or {}
+    rounds = rev.get("rounds") or []
+    pending_id = rev.get("job") or ""
+    if not rev and not core.needs_review(plan) and plan.get("status") != "review_pending":
+        return None
+    last = rounds[-1] if rounds else {}
+    job_id = pending_id or last.get("job") or ""
+    job = next((j for j in listed if j.get("id") == job_id), None) if job_id else None
+    view = workers.view(job) if job else {}
+    verdict = last.get("verdict") or ("approved" if core.review_approved(plan) else "")
+    if pending_id and (not job or job.get("status") in workers.ACTIVE):
+        status = "running"
+    elif core.review_approved(plan):
+        status = "approved"
+    elif core.review_stuck(plan):
+        status = "rejected"
+    elif verdict:
+        status = verdict
+    else:
+        status = "pending"
+    issues = []
+    for iss in (last.get("issues") or [])[:20]:
+        if not isinstance(iss, dict):
+            continue
+        one = {"severity": iss.get("severity") or "", "problem": iss.get("problem") or ""}
+        if iss.get("item_id"):
+            one["itemId"] = iss["item_id"]
+        if iss.get("file"):
+            one["file"] = iss["file"]
+        if iss.get("line"):
+            one["line"] = iss["line"]
+        if iss.get("fix"):
+            one["fix"] = iss["fix"]
+        issues.append(one)
+    return {
+        "status": status,
+        "verdict": verdict,
+        "tier": view.get("tier") or ("review" if job_id else ""),
+        "model": view.get("model") or "",
+        "attempts": len(rounds),
+        "summary": (view.get("report") or "")[:1500],
+        "issues": issues,
+    }
+
+
 def snapshot(project_dir: str) -> dict | None:
     """Снимок плана и воркеров для панели прогресса; None — плана нет."""
     try:
@@ -742,6 +806,7 @@ def snapshot(project_dir: str) -> dict | None:
         key=lambda j: j.get("started", 0), reverse=True)[:4]]
     done = sum(i["status"] in core.CLOSED for i in plan["items"])
     snap = {"root": root, "project": plan["project"], "title": plan["title"], "status": plan["status"],
+            "phase": _phase(plan, jobs, scouts),
             "goal": plan.get("goal") or "", "updatedAt": plan.get("updated_at") or "",
             "done": done, "total": len(plan["items"]), "hold": plan.get("hold") or "",
             "issue": (plan.get("plane") or {}).get("issue_key") or "",
@@ -750,6 +815,7 @@ def snapshot(project_dir: str) -> dict | None:
             "items": [{"id": i["id"], "title": i["title"], "tier": i["tier"], "status": i["status"],
                        "wave": waves.get(i["id"], 0), "acceptance": i.get("acceptance") or "",
                        "files": i.get("files") or [], "dependsOn": list(i.get("depends_on") or []),
+                       "verify": [core.check_label(c) for c in i.get("verify") or []],
                        **({"light": i["light"]} if i.get("light") else {}),
                        **({"evidence": _evidence(i)} if i.get("evidence") else {}),
                        **({"agent": active[i["id"]]} if i["id"] in active else {})} for i in plan["items"]],
@@ -759,6 +825,14 @@ def snapshot(project_dir: str) -> dict | None:
                       "isRunning": j["status"] in workers.ACTIVE, "report": j["report"][:1500],
                       "reason": j["reason"]} for j in jobs],
             "scouts": scouts, "next": next_hint(root, plan)}
+    review_info = _review_info(plan, listed)
+    if review_info is not None:
+        snap["review"] = review_info
+    docs = [{"title": p.get("title") or "", "url": p.get("url") or "",
+             "updatedAt": p.get("updatedAt") or p.get("ts") or ""}
+            for p in core.docs_published(plan)]
+    if docs:
+        snap["docs"] = docs
     if plan["status"] == "finished" and plan.get("summary"):
         snap["summary"] = plan["summary"]
     if plan.get("report"):

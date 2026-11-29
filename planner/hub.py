@@ -98,9 +98,12 @@ def _owner(plan: dict) -> dict:
 
 def _external(plan: dict, phase: str | None) -> dict:
     owner, info = _owner(plan), plan.get("plane") or {}
+    resolved = ("ended" if plan.get("status") == "finished" and phase != "busy"
+                else phase if phase in PHASES
+                else "idle" if plan.get("hold") else "busy")
     out = {"agent": "claude", "cwd": plan.get("root") or "",
            "label": str(info.get("issue_key") or plan.get("project") or os.path.basename(plan.get("root") or ""))[:100],
-           "phase": phase if phase in PHASES else "idle" if plan.get("status") == "finished" or plan.get("hold") else "busy"}
+           "phase": resolved}
     if owner.get("session_id"):
         out["sessionId"] = str(owner["session_id"])
     if owner.get("transcript_path"):
@@ -108,10 +111,34 @@ def _external(plan: dict, phase: str | None) -> dict:
     return out
 
 
+def _snap_phase(snap: dict) -> str:
+    """Резервное вычисление фазы процесса по полям снимка, если phase не передан явно."""
+    status = snap.get("status")
+    if not status:
+        return ""
+    if status == "finished":
+        return "done"
+    if status == "docs_pending":
+        return "docs"
+    if status == "review_pending":
+        return "review"
+    items = snap.get("items") or []
+    if not items and (snap.get("scouts") or []):
+        return "scout"
+    if (snap.get("jobs") or []) or any(
+        i.get("status") not in (None, "", "todo") or i.get("evidence") for i in items
+    ):
+        return "execute"
+    return "plan"
+
+
 def _details(snap: dict) -> dict:
     """Структура процесса из snapshot(): пункты, воркеры, брифы разведки."""
     out = {"goal": snap.get("goal") or "", "next": snap.get("next") or "",
            "updatedAt": snap.get("updatedAt") or ""}
+    phase = snap.get("phase") or _snap_phase(snap)
+    if phase:
+        out["phase"] = phase
     if snap.get("root"):
         out["planDir"] = core.pdir(snap["root"])  # хаб показывает файлы плана во вкладке «Артефакты»
     if snap.get("summary"):
@@ -126,6 +153,8 @@ def _details(snap: dict) -> dict:
                "tier": i.get("tier") or "", "wave": i.get("wave") or 0,
                "acceptance": i.get("acceptance") or "", "files": i.get("files") or [],
                "dependsOn": i.get("dependsOn") or []}
+        if "verify" in i:
+            one["verify"] = [str(v) for v in (i.get("verify") or [])]
         if i.get("light"):
             one["light"] = i["light"]
         if i.get("evidence"):
@@ -155,6 +184,23 @@ def _details(snap: dict) -> dict:
             one["brief"] = s["brief"][:1500]
         scouts.append(one)
     out["scouts"] = scouts
+    if isinstance(snap.get("review"), dict):
+        rev = snap["review"]
+        out["review"] = {
+            "status": rev.get("status") or "",
+            "verdict": rev.get("verdict") or "",
+            "tier": rev.get("tier") or "",
+            "model": rev.get("model") or "",
+            "attempts": int(rev.get("attempts") or 0),
+            "summary": (rev.get("summary") or "")[:1500],
+            "issues": list(rev.get("issues") or [])[:20],
+        }
+    if snap.get("docs"):
+        out["docs"] = [
+            {"title": d.get("title") or "", "url": d.get("url") or "",
+             "updatedAt": d.get("updatedAt") or d.get("ts") or ""}
+            for d in snap["docs"]
+        ]
     return out
 
 

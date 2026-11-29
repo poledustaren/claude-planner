@@ -42,9 +42,10 @@ export const register: Register = on => {
   let lastRaw = ''
   let isLive = false
   let isPolling = false
+  const openedPlans = new Set<string>()
 
   on('session.start', async ($, e, next) => {
-    if (!e.isInteractive) {
+    if (!e.isInteractive && e.surface !== 'desktop') {
       return next(e)
     }
 
@@ -67,6 +68,20 @@ export const register: Register = on => {
         await update($, board, () => fresh)
         const live = fresh.plans.filter(plan => plan.isActive)
         $.ui.status(live.length > 0 ? `план ${live.map(headline).join(' | ')}` : undefined)
+
+        const newPlans = live.filter(plan => !openedPlans.has(`${plan.root}\0${plan.title}`))
+        if (newPlans.length > 0) {
+          for (const plan of newPlans) {
+            openedPlans.add(`${plan.root}\0${plan.title}`)
+          }
+          if (!(await read($, isHidden)) && typeof $.ui?.open === 'function') {
+            try {
+              await $.ui.open({ id: PANE, title: 'План' })
+            } catch {
+              // игнорируем, если хост не поддерживает открытие панели
+            }
+          }
+        }
       } catch {
         // cplan не установлен или вернул не JSON: панель просто молчит
       } finally {
@@ -94,8 +109,8 @@ export const register: Register = on => {
   })
 
   on('tool.call', async ($, e, next) => {
-    const input = e as unknown as Record<string, unknown>
-    const dir = input.project_dir
+    const raw = e as unknown as { project_dir?: unknown; input?: { project_dir?: unknown } }
+    const dir = raw.project_dir ?? raw.input?.project_dir
     const isPlanner = e.tool.startsWith('mcp__planner__') && typeof dir === 'string'
 
     if (isPlanner) {
@@ -132,24 +147,38 @@ export const register: Register = on => {
     const { Box, Text } = $.ui.resolve(e)
     const width = Math.max(20, e.props.bodyColumns)
     const room = Math.max(1, Math.min(6, e.props.maxRows - 1))
-    const rows: { text: string; isHead: boolean; isBad: boolean }[] = []
+    const rows: { text: string; isHead: boolean; isDim: boolean; color?: 'error' | 'suggestion' }[] = []
+    const rank = (status: string): number => (status === 'in_progress' ? 0 : status === 'todo' ? 1 : 2)
 
     for (const plan of live) {
-      rows.push({ text: `План ${headline(plan)} — ${plan.title}`, isHead: true, isBad: false })
+      rows.push({ text: `План ${headline(plan)} — ${plan.title}`, isHead: true, isDim: false })
 
       for (const job of plan.jobs.filter(one => one.isRunning)) {
-        rows.push({ text: `  ${jobLine(job)}`, isHead: false, isBad: false })
+        rows.push({ text: `  ${jobLine(job)}`, isHead: false, isDim: true })
       }
 
       for (const item of plan.items.filter(one => one.status === 'failed')) {
-        rows.push({ text: `  ✘ п.${item.id} ${item.title}`, isHead: false, isBad: true })
+        rows.push({ text: `  ✘ п.${item.id} ${item.title}`, isHead: false, isDim: false, color: 'error' })
+      }
+
+      const rest = plan.items
+        .filter(one => one.status !== 'failed')
+        .sort((a, b) => rank(a.status) - rank(b.status))
+
+      for (const item of rest) {
+        rows.push({
+          text: `  ${MARK[item.status] ?? '?'} п.${item.id} ${item.title}`,
+          isHead: false,
+          isDim: item.status === 'done' || item.status === 'skipped',
+          color: item.status === 'in_progress' ? 'suggestion' : undefined,
+        })
       }
     }
 
     return (
       <Box flexDirection="column">
         {rows.slice(0, room).map(row => (
-          <Text bold={row.isHead} dimColor={!row.isHead && !row.isBad} color={row.isBad ? 'error' : undefined}>
+          <Text bold={row.isHead} dimColor={row.isDim} color={row.color}>
             {clip(row.text, width)}
           </Text>
         ))}

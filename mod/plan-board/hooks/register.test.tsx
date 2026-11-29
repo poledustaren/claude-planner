@@ -64,12 +64,19 @@ const PANE = {
   },
 } as const
 
-const world = (on: Parameters<TestBody>[1], plans: unknown[]) => {
+const world = (on: Parameters<TestBody>[1], initialPlans: unknown[]) => {
+  let plans = initialPlans
   const ran: string[][] = []
   const statuses: (string | undefined)[] = []
+  const opened: unknown[] = []
   on('command.register', () => ({ value: { command: 'plan-board' } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('tool.call', () => ({ result: {} }))
+  on('ui.open', (_, e) => {
+    opened.push(e)
+
+    return { value: { isPlaced: true } }
+  })
   on('ui.status', (_, e) => {
     statuses.push(e as unknown as string | undefined)
 
@@ -89,7 +96,14 @@ const world = (on: Parameters<TestBody>[1], plans: unknown[]) => {
     }
   })
 
-  return { ran, statuses }
+  return {
+    ran,
+    statuses,
+    opened,
+    setPlans: (next: unknown[]) => {
+      plans = next
+    },
+  }
 }
 
 test('the band shows the plan, its running worker and the failed item', async ($, on) => {
@@ -107,6 +121,8 @@ test('the band shows the plan, its running worker and the failed item', async ($
     const job = await ui.find({ type: 'Text', text: /п\.2 code/ })
     expect(job?.text).toContain('шаг 5 ctx 7k  Edit src/api/orders.py')
     expect((await ui.find({ type: 'Text', text: /Миграция/ }))?.text).toBe('  ✘ п.3 Миграция')
+    expect((await ui.find({ type: 'Text', text: /Обработчик/ }))?.text).toBe('  ▶ п.2 Обработчик')
+    expect((await ui.find({ type: 'Text', text: /Модель/ }))?.text).toBe('  ✔ п.1 Модель')
     await ui.unmount()
   }
 })
@@ -165,4 +181,67 @@ test('a headless session starts no polling', async ($, on) => {
   await $.session.start({ cwd: '/work/shop', surface: null, isInteractive: false })
   await clock.advance(60000)
   expect(ran.length).toBe(0)
+})
+
+test('auto-opens the pane once per active plan (root + title)', async ($, on) => {
+  const clock = mock.clock(on)
+  const { opened, setPlans } = world(on, [PLAN])
+
+  await $.session.start({ cwd: '/work/shop', surface: 'desktop', isInteractive: true })
+  await clock.advance(0)
+  expect(opened.length).toBe(1)
+
+  setPlans([{ ...PLAN, done: 2 }])
+  await clock.advance(2000)
+  expect(opened.length).toBe(1)
+
+  setPlans([{ ...PLAN, title: 'Новый план' }])
+  await clock.advance(2000)
+  expect(opened.length).toBe(2)
+})
+
+test('desktop non-interactive session polls and tool.call reads nested input.project_dir', async ($, on) => {
+  const clock = mock.clock(on)
+  const { ran } = world(on, [PLAN])
+
+  await $.session.start({ cwd: '/home/me', surface: 'desktop', isInteractive: false })
+  await clock.advance(0)
+  expect(ran[0]?.slice(-1)).toEqual(['/home/me'])
+
+  await $.tool.call({
+    tool: 'mcp__planner__plan_run',
+    input: { project_dir: '/work/shop' },
+  } as unknown as Parameters<typeof $.tool.call>[0])
+  await clock.advance(2000)
+  expect(ran.at(-1)?.slice(-2)).toEqual(['/home/me', '/work/shop'])
+})
+
+test('above-prompt prioritizes in_progress and todo items within available room', async ($, on) => {
+  const clock = mock.clock(on)
+  world(on, [
+    {
+      ...PLAN,
+      jobs: [],
+      items: [
+        { id: '1', title: 'Готовый', tier: 'code-low', status: 'done', wave: 1 },
+        { id: '2', title: 'В очереди', tier: 'code', status: 'todo', wave: 2 },
+        { id: '3', title: 'Упавший', tier: 'main', status: 'failed', wave: 2 },
+        { id: '4', title: 'Текущий', tier: 'code', status: 'in_progress', wave: 2 },
+      ],
+    },
+  ])
+
+  await $.session.start({ cwd: '/work/shop', surface: 'terminal', isInteractive: true })
+  await clock.advance(0)
+
+  const ui = await $.ui.mount({
+    ...BAND,
+    surface: 'terminal',
+    props: { ...BAND.props, maxRows: 5 },
+  })
+  expect((await ui.find({ type: 'Text', text: /Упавший/ }))?.text).toBe('  ✘ п.3 Упавший')
+  expect((await ui.find({ type: 'Text', text: /Текущий/ }))?.text).toBe('  ▶ п.4 Текущий')
+  expect((await ui.find({ type: 'Text', text: /В очереди/ }))?.text).toBe('  · п.2 В очереди')
+  expect(await ui.find({ type: 'Text', text: /Готовый/ })).toBeNull()
+  await ui.unmount()
 })
