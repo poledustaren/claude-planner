@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import urllib.error
 import urllib.request
@@ -22,8 +23,33 @@ from . import core
 ENV_URL, ENV_TOKEN_FILE, ENV_TASK = "HUB2_PLAN_URL", "HUB2_HOOK_TOKEN_FILE", "HUB2_TASK"
 HUB_CONFIG = "~/.hub2/config.json"
 OWNERS_DIR = "~/.cache/claude-planner/owners"  # хук track пишет сюда, какая сессия ведёт план папки
+LOG_PATH = "~/.cache/claude-planner/server.log"
 PHASES = ("busy", "idle", "ended")
 TIMEOUT = 2
+
+
+def _clip(val, limit: int) -> str:
+    if val is None:
+        return ""
+    s = str(val)
+    return s if len(s) <= limit else s[:limit]
+
+
+def _num(val, default=0):
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return default
+    return val if math.isfinite(val) else default
+
+
+def _log_http_error(url: str, task: str, status: int, body: str) -> None:
+    try:
+        path = os.path.expanduser(LOG_PATH)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        snippet = " ".join(body.split())[:500]
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(f"{core.now()} hub.notify HTTP {status} task={task} url={url} body={snippet}\n")
+    except OSError:
+        pass
 
 
 def _token(path: str) -> str:
@@ -101,14 +127,70 @@ def _external(plan: dict, phase: str | None) -> dict:
     resolved = ("ended" if plan.get("status") == "finished" and phase != "busy"
                 else phase if phase in PHASES
                 else "idle" if plan.get("hold") else "busy")
-    out = {"agent": "claude", "cwd": plan.get("root") or "",
-           "label": str(info.get("issue_key") or plan.get("project") or os.path.basename(plan.get("root") or ""))[:100],
+    out = {"agent": "claude", "cwd": _clip(plan.get("root") or "", 4096),
+           "label": _clip(info.get("issue_key") or plan.get("project") or os.path.basename(plan.get("root") or ""), 100),
            "phase": resolved}
     if owner.get("session_id"):
-        out["sessionId"] = str(owner["session_id"])
+        out["sessionId"] = _clip(owner["session_id"], 200)
     if owner.get("transcript_path"):
-        out["transcriptPath"] = str(owner["transcript_path"])
+        out["transcriptPath"] = _clip(owner["transcript_path"], 4096)
     return out
+
+
+def _format_evidence(ev: dict) -> dict:
+    out: dict = {"passed": bool(ev.get("passed"))}
+    if ev.get("label") is not None:
+        out["label"] = _clip(ev["label"], 500)
+    if ev.get("note") not in (None, ""):
+        out["note"] = _clip(ev["note"], 4000)
+    if ev.get("at") not in (None, ""):
+        out["at"] = _clip(ev["at"], 100)
+    return out
+
+
+def _format_check(c: dict) -> dict:
+    one: dict = {}
+    if c.get("kind") not in (None, ""):
+        one["kind"] = _clip(c["kind"], 100)
+    if c.get("name") not in (None, ""):
+        one["name"] = _clip(c["name"], 200)
+    if c.get("cmd") not in (None, ""):
+        one["cmd"] = _clip(c["cmd"], 2000)
+    if isinstance(c.get("passed"), bool):
+        one["passed"] = c["passed"]
+    if c.get("output") not in (None, ""):
+        one["output"] = _clip(c["output"], 4000)
+    if c.get("note") not in (None, ""):
+        one["note"] = _clip(c["note"], 4000)
+    if c.get("at") not in (None, ""):
+        one["at"] = _clip(c["at"], 100)
+    return one
+
+
+def _format_review_issue(iss):
+    if isinstance(iss, str):
+        return _clip(iss, 4000)
+    if not isinstance(iss, dict):
+        return _clip(iss, 4000)
+    one: dict = {}
+    if "severity" in iss and iss.get("severity") is not None:
+        one["severity"] = _clip(iss["severity"], 100)
+    item_id = iss.get("itemId") if iss.get("itemId") not in (None, "") else iss.get("item_id")
+    if item_id not in (None, ""):
+        one["itemId"] = _clip(item_id, 200)
+    if iss.get("file") not in (None, ""):
+        one["file"] = _clip(iss["file"], 1000)
+    line = iss.get("line")
+    if line not in (None, ""):
+        if not isinstance(line, bool) and isinstance(line, (int, float)) and math.isfinite(line):
+            one["line"] = line
+        else:
+            one["line"] = _clip(line, 100)
+    if "problem" in iss and iss.get("problem") is not None:
+        one["problem"] = _clip(iss["problem"], 4000)
+    if iss.get("fix") not in (None, ""):
+        one["fix"] = _clip(iss["fix"], 4000)
+    return one
 
 
 def _snap_phase(snap: dict) -> str:
@@ -133,81 +215,129 @@ def _snap_phase(snap: dict) -> str:
 
 
 def _details(snap: dict) -> dict:
-    """Структура процесса из snapshot(): пункты, воркеры, брифы разведки."""
-    out = {"goal": snap.get("goal") or "", "next": snap.get("next") or "",
-           "updatedAt": snap.get("updatedAt") or ""}
+    """Структура процесса из snapshot(): пункты, воркеры, брифы разведки (строго по PlanDetailsSchema)."""
+    out = {"goal": _clip(snap.get("goal") or "", 4000),
+           "next": _clip(snap.get("next") or "", 4000),
+           "updatedAt": _clip(snap.get("updatedAt") or "", 100)}
     phase = snap.get("phase") or _snap_phase(snap)
     if phase:
-        out["phase"] = phase
+        out["phase"] = _clip(phase, 100)
+    if snap.get("workerMode"):
+        out["workerMode"] = _clip(snap["workerMode"], 100)
     if snap.get("root"):
-        out["planDir"] = core.pdir(snap["root"])  # хаб показывает файлы плана во вкладке «Артефакты»
+        out["planDir"] = _clip(core.pdir(snap["root"]), 4096)  # хаб показывает файлы плана во вкладке «Артефакты»
     if snap.get("summary"):
-        out["summary"] = snap["summary"]
+        out["summary"] = _clip(snap["summary"], 20_000)
     if snap.get("deploy"):
-        out["deploy"] = snap["deploy"]
+        out["deploy"] = _clip(snap["deploy"], 100)
     if snap.get("report"):
-        out["report"] = snap["report"]
+        out["report"] = _clip(snap["report"], 300)
     items = []
     for i in (snap.get("items") or [])[:60]:
-        one = {"id": i.get("id") or "", "title": i.get("title") or "", "status": i.get("status") or "",
-               "tier": i.get("tier") or "", "wave": i.get("wave") or 0,
-               "acceptance": i.get("acceptance") or "", "files": i.get("files") or [],
-               "dependsOn": i.get("dependsOn") or []}
+        if not isinstance(i, dict):
+            continue
+        one = {"id": _clip(i.get("id") or "", 200),
+               "title": _clip(i.get("title") or "", 500),
+               "status": _clip(i.get("status") or "", 100),
+               "tier": _clip(i.get("tier") or "", 100),
+               "wave": _num(i.get("wave"), 0),
+               "acceptance": _clip(i.get("acceptance") or "", 4000),
+               "files": [_clip(f, 1000) for f in (i.get("files") or [])[:100]],
+               "dependsOn": [_clip(d, 200) for d in (i.get("dependsOn") or [])[:60]]}
         if "verify" in i:
-            one["verify"] = [str(v) for v in (i.get("verify") or [])]
+            one["verify"] = [_clip(v, 2000) for v in (i.get("verify") or [])[:30]]
+        if i.get("context"):
+            one["context"] = _clip(i["context"], 8000)
+        if isinstance(i.get("checks"), list):
+            one["checks"] = [_format_check(c) for c in i["checks"][:30] if isinstance(c, dict)]
+        if i.get("jobId"):
+            one["jobId"] = _clip(i["jobId"], 200)
         if i.get("light"):
-            one["light"] = i["light"]
-        if i.get("evidence"):
-            one["evidence"] = i["evidence"]
+            one["light"] = _clip(i["light"], 100)
+        if isinstance(i.get("evidence"), dict):
+            one["evidence"] = _format_evidence(i["evidence"])
         if i.get("agent"):
-            one["agent"] = i["agent"]
+            one["agent"] = _clip(i["agent"], 200)
         items.append(one)
     out["items"] = items
     jobs = []
     for j in (snap.get("jobs") or [])[:24]:
-        one = {"id": j.get("id") or j.get("job") or "", "item": j.get("item") or "",
-               "kind": j.get("kind") or "", "tier": j.get("tier") or "", "model": j.get("model") or "",
-               "status": j.get("status") or "", "running": bool(j.get("running", j.get("isRunning"))),
-               "sec": j.get("sec") or 0, "steps": j.get("steps") or 0, "cost": j.get("cost") or 0,
-               "last": (j.get("last") or "")[:160]}
+        if not isinstance(j, dict):
+            continue
+        one = {"id": _clip(j.get("id") or j.get("job") or "", 200),
+               "item": _clip(j.get("item") or "", 200),
+               "kind": _clip(j.get("kind") or "", 100),
+               "tier": _clip(j.get("tier") or "", 100),
+               "model": _clip(j.get("model") or "", 200),
+               "status": _clip(j.get("status") or "", 100),
+               "running": bool(j.get("running", j.get("isRunning"))),
+               "sec": _num(j.get("sec"), 0),
+               "steps": _num(j.get("steps"), 0),
+               "cost": _num(j.get("cost"), 0),
+               "last": _clip(j.get("last") or "", 160)}
+        if j.get("toolCalls") is not None:
+            one["toolCalls"] = _num(j["toolCalls"], 0)
+        if isinstance(j.get("tokens"), dict):
+            tok = j["tokens"]
+            t_out = {"in": _num(tok.get("in"), 0), "out": _num(tok.get("out"), 0)}
+            if tok.get("cache") is not None:
+                t_out["cache"] = _num(tok["cache"], 0)
+            one["tokens"] = t_out
+        if isinstance(j.get("touchedFiles"), list):
+            one["touchedFiles"] = [_clip(f, 1000) for f in j["touchedFiles"][:100]]
         if j.get("report"):
-            one["report"] = j["report"][:1500]
+            one["report"] = _clip(j["report"], 1500)
         if j.get("reason"):
-            one["reason"] = j["reason"]
+            one["reason"] = _clip(j["reason"], 4000)
         jobs.append(one)
     out["jobs"] = jobs
     scouts = []
     for s in (snap.get("scouts") or [])[:4]:
-        one = {"id": s.get("id") or "", "question": (s.get("question") or "")[:300],
-               "model": s.get("model") or "", "status": s.get("status") or "", "sec": s.get("sec") or 0}
+        if not isinstance(s, dict):
+            continue
+        one = {"id": _clip(s.get("id") or "", 200),
+               "question": _clip(s.get("question") or "", 300),
+               "model": _clip(s.get("model") or "", 200),
+               "status": _clip(s.get("status") or "", 100),
+               "sec": _num(s.get("sec"), 0)}
+        if s.get("tier"):
+            one["tier"] = _clip(s["tier"], 100)
+        if s.get("steps") is not None:
+            one["steps"] = _num(s["steps"], 0)
         if s.get("brief"):
-            one["brief"] = s["brief"][:1500]
+            one["brief"] = _clip(s["brief"], 1500)
         scouts.append(one)
     out["scouts"] = scouts
     if isinstance(snap.get("review"), dict):
         rev = snap["review"]
         out["review"] = {
-            "status": rev.get("status") or "",
-            "verdict": rev.get("verdict") or "",
-            "tier": rev.get("tier") or "",
-            "model": rev.get("model") or "",
-            "attempts": int(rev.get("attempts") or 0),
-            "summary": (rev.get("summary") or "")[:1500],
-            "issues": list(rev.get("issues") or [])[:20],
+            "status": _clip(rev.get("status") or "", 100),
+            "verdict": _clip(rev.get("verdict") or "", 100),
+            "tier": _clip(rev.get("tier") or "", 100),
+            "model": _clip(rev.get("model") or "", 200),
+            "attempts": int(_num(rev.get("attempts"), 0)),
+            "summary": _clip(rev.get("summary") or "", 1500),
+            "issues": [_format_review_issue(iss) for iss in (rev.get("issues") or [])[:50]],
         }
-    if snap.get("docs"):
-        out["docs"] = [
-            {"title": d.get("title") or "", "url": d.get("url") or "",
-             "updatedAt": d.get("updatedAt") or d.get("ts") or ""}
-            for d in snap["docs"]
+    if isinstance(snap.get("docs"), list):
+        docs = [
+            {"title": _clip(d.get("title") or "", 500),
+             "url": _clip(d.get("url") or "", 2000),
+             "updatedAt": _clip(d.get("updatedAt") or d.get("ts") or "", 100)}
+            for d in snap["docs"][:20] if isinstance(d, dict)
         ]
+        if docs:
+            out["docs"] = docs
     return out
 
 
 def event(plan: dict, details: dict | None = None, phase: str | None = None) -> dict:
-    body = {"status": plan.get("status") or "active", "hold": plan.get("hold") or "",
-            "done": sum(i["status"] in core.CLOSED for i in plan.get("items", [])),
-            "total": len(plan.get("items", [])), "title": plan.get("title") or ""}
+    items = plan.get("items") or []
+    body = {"status": _clip(plan.get("status") or "active", 100),
+            "hold": _clip(plan.get("hold") or "", 4000),
+            "done": sum(i["status"] in core.CLOSED for i in items),
+            "total": len(items),
+            "title": _clip(plan.get("title") or "", 500)}
     if details is not None:
         body["details"] = _details(details)
     if external(plan):
@@ -230,7 +360,14 @@ def notify(plan: dict | None, details: dict | None = None, phase: str | None = N
         with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=TIMEOUT) as resp:
             return 200 <= resp.status < 300
     except urllib.error.HTTPError as exc:
-        exc.close()  # раннер отказал (нет такой сессии) — это не сбой планера
+        try:
+            raw = exc.read(2048) or b""
+            resp_body = raw.decode("utf-8", errors="replace")
+        except OSError:
+            resp_body = ""
+        finally:
+            exc.close()
+        _log_http_error(url, task, exc.code, resp_body)
         return False
     except (OSError, ValueError):
         return False

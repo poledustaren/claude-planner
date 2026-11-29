@@ -12,7 +12,7 @@ import urllib.request
 from unittest import mock
 
 from helpers import ROOT, ProjectCase, core, flow, item, outline, plane, workers
-from planner import graph, server, supervisor
+from planner import graph, hub, server, supervisor
 
 HOOKS = os.path.join(ROOT, "planner", "hooks.py")
 SERVER = os.path.join(ROOT, "planner", "server.py")
@@ -632,6 +632,300 @@ class P1FixesTests(ProjectCase):
             skill_md = fh.read()
         self.assertIn("jq", skill_md)
         self.assertIn("пайпов `|`", skill_md)
+
+
+class HubReliabilityTests(ProjectCase):
+    def _start_runner(self, status: int = 200, resp_body: bytes = b"{}"):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        got = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(n)
+                got.append({
+                    "path": self.path,
+                    "auth": self.headers.get("Authorization"),
+                    "task": self.headers.get("X-Hub2-Task"),
+                    "body": json.loads(raw.decode("utf-8")),
+                })
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(resp_body)
+
+            def log_message(self, *_a):
+                pass
+
+        srv = HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(lambda: (srv.shutdown(), srv.server_close()))
+        token_path = os.path.join(self.home, f"hook-token-{srv.server_port}")
+        with open(token_path, "w", encoding="utf-8") as fh:
+            fh.write("tok-test\n")
+        url = f"http://127.0.0.1:{srv.server_port}/api/runner/plan"
+        return url, token_path, got
+
+    def test_hub_details_and_evidence_truncate_to_zod_caps(self):
+        # 1. Длинные verify-команды (>1600 символов) не раздувают evidence.label сверх 500
+        long_checks = [f"python3 -c 'print({n})' # " + ("x" * 350) for n in range(6)]
+        plan = core.init(self.dir, "План обрезки", "проверка жёстких лимитов PlanDetailsSchema",
+                         [item("Пункт с длинными проверками", verify=long_checks)])
+        self.assertGreater(len("; ".join(long_checks)), 1600)
+        core.verify_items(self.dir, ["1"])
+        it = core.find(core.load(self.dir), "1")
+        ev_flow = flow._evidence(it)
+        self.assertEqual(len(ev_flow["label"]), 500)
+        self.assertLessEqual(len(ev_flow["at"]), 100)
+        ev_note = flow._evidence({**it, "evidence": [{"passed": True, "note": "N" * 5000, "ts": "T" * 200}]})
+        self.assertEqual(len(ev_note["label"]), 500)
+        self.assertEqual(len(ev_note["note"]), 4000)
+        self.assertEqual(len(ev_note["at"]), 100)
+
+        # 2. _details() жёстко режет ВСЕ поля и массивы под лимиты runnerRoutes.ts
+        huge_snap = {
+            "root": self.dir,
+            "status": "active",
+            "phase": "P" * 200,
+            "goal": "G" * 5000,
+            "next": "N" * 5000,
+            "updatedAt": "U" * 200,
+            "summary": "S" * 25000,
+            "items": [{
+                "id": f"i{k}-" + "x" * 250,
+                "title": "T" * 700,
+                "status": "S" * 200,
+                "tier": "R" * 200,
+                "wave": float("nan"),
+                "acceptance": "A" * 5000,
+                "verify": ["V" * 2500 for _ in range(40)],
+                "context": "C" * 9000,
+                "checks": [{
+                    "kind": "K" * 150, "name": "N" * 300, "cmd": "X" * 2500,
+                    "passed": True, "output": "O" * 5000, "note": "M" * 5000, "at": "A" * 150,
+                } for _ in range(40)],
+                "files": ["F" * 1200 for _ in range(120)],
+                "dependsOn": ["D" * 300 for _ in range(80)],
+                "evidence": {"passed": True, "label": "E" * 1800, "note": "Z" * 5000, "at": "T" * 200},
+                "agent": "G" * 300,
+            } for k in range(70)],
+            "jobs": [{
+                "id": "J" * 300, "item": "I" * 300, "kind": "K" * 200, "tier": "T" * 200,
+                "model": "M" * 300, "status": "S" * 200, "running": True,
+                "sec": float("inf"), "steps": 3, "cost": float("nan"),
+                "last": "L" * 500, "report": "R" * 3000, "reason": "E" * 5000,
+            } for _ in range(30)],
+            "scouts": [{
+                "id": "S" * 300, "question": "Q" * 600, "model": "M" * 300,
+                "status": "S" * 200, "sec": 5, "brief": "B" * 3000,
+            } for _ in range(7)],
+            "review": {
+                "status": "S" * 200, "verdict": "V" * 200, "tier": "T" * 200,
+                "model": "M" * 300, "attempts": 2, "summary": "U" * 3000,
+                "issues": [
+                    {"severity": "S" * 200, "item_id": "I" * 300, "file": "F" * 1500,
+                     "line": "L" * 200, "problem": "P" * 5000, "fix": "X" * 5000}
+                    for _ in range(35)
+                ] + ["Y" * 5000 for _ in range(25)],
+            },
+            "docs": [{"title": "D" * 700, "url": "https://w/" + "u" * 2500, "updatedAt": "A" * 200} for _ in range(25)],
+        }
+        d = hub._details(huge_snap)
+        self.assertEqual(len(d["goal"]), 4000)
+        self.assertEqual(len(d["next"]), 4000)
+        self.assertEqual(len(d["updatedAt"]), 100)
+        self.assertEqual(len(d["summary"]), 20000)
+        self.assertEqual(len(d["phase"]), 100)
+        self.assertEqual(len(d["items"]), 60)
+        self.assertEqual(len(d["jobs"]), 24)
+        self.assertEqual(len(d["scouts"]), 4)
+        self.assertEqual(len(d["docs"]), 20)
+        self.assertEqual(len(d["docs"][0]["title"]), 500)
+        self.assertEqual(len(d["docs"][0]["url"]), 2000)
+        self.assertEqual(len(d["docs"][0]["updatedAt"]), 100)
+
+        it0 = d["items"][0]
+        self.assertEqual(len(it0["id"]), 200)
+        self.assertEqual(len(it0["title"]), 500)
+        self.assertEqual(len(it0["acceptance"]), 4000)
+        self.assertEqual(it0["wave"], 0)
+        self.assertEqual(len(it0["verify"]), 30)
+        self.assertEqual(len(it0["verify"][0]), 2000)
+        self.assertEqual(len(it0["checks"]), 30)
+        self.assertEqual(len(it0["checks"][0]["cmd"]), 2000)
+        self.assertEqual(len(it0["checks"][0]["output"]), 4000)
+        self.assertEqual(len(it0["files"]), 100)
+        self.assertEqual(len(it0["files"][0]), 1000)
+        self.assertEqual(len(it0["dependsOn"]), 60)
+        self.assertEqual(len(it0["dependsOn"][0]), 200)
+        self.assertEqual(len(it0["evidence"]["label"]), 500)
+        self.assertEqual(len(it0["evidence"]["note"]), 4000)
+        self.assertEqual(len(it0["evidence"]["at"]), 100)
+
+        self.assertEqual(len(d["jobs"][0]["reason"]), 4000)
+        self.assertEqual(d["jobs"][0]["sec"], 0)
+        self.assertEqual(d["jobs"][0]["cost"], 0)
+
+        self.assertEqual(len(d["review"]["issues"]), 50)
+        iss_dict = d["review"]["issues"][0]
+        self.assertEqual(len(iss_dict["severity"]), 100)
+        self.assertEqual(len(iss_dict["itemId"]), 200)
+        self.assertEqual(len(iss_dict["file"]), 1000)
+        self.assertEqual(len(iss_dict["line"]), 100)
+        self.assertEqual(len(iss_dict["problem"]), 4000)
+        self.assertEqual(len(iss_dict["fix"]), 4000)
+        self.assertEqual(len(d["review"]["issues"][35]), 4000)
+
+    def test_hub_notify_logs_http_400_to_server_log(self):
+        err_body = json.dumps({"error": "bad_request", "message": "zod: " + ("z" * 800)}).encode("utf-8")
+        url, token_path, got = self._start_runner(status=400, resp_body=err_body)
+        with mock.patch.dict(os.environ, {hub.ENV_URL: url, hub.ENV_TOKEN_FILE: token_path, hub.ENV_TASK: "task-400"}):
+            ok = hub.notify({"status": "active", "title": "t", "items": []})
+        self.assertFalse(ok)
+        self.assertEqual(len(got), 1)
+        log_path = os.path.join(self.home, ".cache", "claude-planner", "server.log")
+        self.assertTrue(os.path.isfile(log_path))
+        with open(log_path, encoding="utf-8") as fh:
+            line = fh.read().strip().splitlines()[-1]
+        self.assertIn("hub.notify HTTP 400", line)
+        self.assertIn("task=task-400", line)
+        self.assertIn("bad_request", line)
+        self.assertLess(len(line), 750)  # тело ошибки усечено до <=500 символов
+
+    def test_phase1_scout_pushes_to_hub_before_plan_init_and_over_finished_plan(self):
+        url, token_path, got = self._start_runner(status=200)
+        hub_env = {hub.ENV_URL: url, hub.ENV_TOKEN_FILE: token_path, hub.ENV_TASK: "task-scout"}
+        with mock.patch.dict(os.environ, hub_env):
+            # 1. До plan_init вообще нет plan.json — scout() шлёт Phase-1 снимок при старте и завершении
+            self.assertIsNone(core.load(self.dir, required=False))
+            flow.scout(self.dir, ["Где определена функция a в проекте?"], wait=True)
+            self.assertGreaterEqual(len(got), 2)
+            first, last = got[0]["body"], got[-1]["body"]
+            self.assertEqual(first["status"], "active")
+            self.assertEqual(first["details"]["phase"], "scout")
+            self.assertEqual(first["details"]["items"], [])
+            self.assertEqual(len(first["details"]["scouts"]), 1)
+            self.assertTrue(first["details"]["planDir"].endswith("/.cplan"))
+            self.assertEqual(last["details"]["phase"], "scout")
+            self.assertEqual(last["details"]["scouts"][0]["status"], "DONE")
+            self.assertTrue(last["details"]["scouts"][0].get("brief"))
+
+            # 2. Поверх старого finished-плана новый scout() шлёт active/scout, а не старый finished
+            flow.init(self.dir, "Старый план", "цель старого плана", [item()])
+            self.write("out.txt", "ok")
+            flow.run(self.dir, wait=False)
+            flow.verify(self.dir)
+            flow.finish(self.dir, "старый план закрыт")
+            got.clear()
+
+            flow.scout(self.dir, ["Проверь функцию b в проекте?"], wait=False)
+            self.assertEqual(len(got), 1)
+            ev = got[0]["body"]
+            self.assertEqual(ev["status"], "active")
+            self.assertEqual(ev["details"]["phase"], "scout")
+            self.assertEqual(len(ev["details"]["scouts"]), 1)
+            flow.jobs(self.dir, wait=True, mode="all", timeout=30)
+
+    def test_wait_throttles_live_hub_progress_and_isolates_errors(self):
+        url, token_path, got = self._start_runner(status=200)
+        hub_env = {hub.ENV_URL: url, hub.ENV_TOKEN_FILE: token_path, hub.ENV_TASK: "task-wait"}
+        with mock.patch.dict(os.environ, hub_env):
+            flow.init(self.dir, "План ожидания", "проверка троттлинга прогресса в wait",
+                      [item(tier="code", files=["a.py"], verify=["python3 a.py"])])
+            got.clear()
+
+            jid = "i1-000000-wait"
+            job = {"id": jid, "root": self.dir, "kind": "item", "tier": "code", "item_id": "1",
+                   "model": "sonnet", "status": "RUNNING", "started": time.time(),
+                   "supervisor_pid": os.getpid()}
+            workers.write_job(job)
+            core.atomic_write(
+                workers.stream_path(self.dir, jid),
+                json.dumps({"type": "assistant", "message": {
+                    "id": "m1", "usage": {"input_tokens": 10, "output_tokens": 5},
+                    "content": [{"type": "tool_use", "name": "Read", "input": {"file_path": "a.py"}}],
+                }}) + "\n",
+            )
+
+            # Имитируем 11 секунд тиков по 1s — пуши должны уйти на 5s и 10s (ровно 2 раза)
+            clock = [0.0]
+
+            def fake_sleep(dt_s):
+                clock[0] += dt_s
+                if clock[0] >= 11.0:
+                    workers.update_job(self.dir, jid, status="DONE", ended=time.time())
+
+            with mock.patch.object(workers.time, "monotonic", side_effect=lambda: clock[0]), \
+                 mock.patch.object(workers.time, "sleep", side_effect=fake_sleep):
+                res = workers.wait(self.dir, [jid], mode="all", timeout=30)
+            self.assertEqual(res[0]["status"], "DONE")
+            self.assertEqual(len(got), 2)
+            self.assertTrue(got[0]["body"]["details"]["jobs"][0]["running"])
+            self.assertEqual(got[0]["body"]["details"]["jobs"][0]["steps"], 1)
+
+            # Ошибки Hub/on_tick полностью изолированы и не ломают wait()
+            jid2 = "i1-000000-boom"
+            workers.write_job({**job, "id": jid2, "status": "RUNNING"})
+            clock2 = [0.0]
+            attempts = [0]
+
+            def fake_sleep2(dt_s):
+                clock2[0] += dt_s
+                if clock2[0] >= 6.0:
+                    workers.update_job(self.dir, jid2, status="DONE", ended=time.time())
+
+            def exploding_notify(*_a, **_kw):
+                attempts[0] += 1
+                raise RuntimeError("hub network blip")
+
+            with mock.patch.object(hub, "notify", side_effect=exploding_notify), \
+                 mock.patch.object(workers.time, "monotonic", side_effect=lambda: clock2[0]), \
+                 mock.patch.object(workers.time, "sleep", side_effect=fake_sleep2):
+                res2 = workers.wait(self.dir, [jid2], mode="all", timeout=30)
+            self.assertEqual(res2[0]["status"], "DONE")
+            self.assertGreaterEqual(attempts[0], 1)
+
+    def test_scrub_env_strips_hub2_session_vars_in_child_and_supervisor(self):
+        for k in ("HUB2_TASK", "HUB2_PLAN_URL", "HUB2_HOOK_TOKEN_FILE"):
+            self.assertIn(k, workers.SCRUB_ENV)
+        dirty = {
+            "HUB2_TASK": "parent-task-id",
+            "HUB2_PLAN_URL": "http://127.0.0.1:7920/api/runner/plan",
+            "HUB2_HOOK_TOKEN_FILE": "/tmp/parent-hook-token",
+            "HUB2_DEPLOY": "master",
+            "CPLAN_ALLOW_CUSTOM_ANTHROPIC_ENV": "1",
+        }
+        with mock.patch.dict(os.environ, dirty):
+            env = workers.child_env()
+            for k in ("HUB2_TASK", "HUB2_PLAN_URL", "HUB2_HOOK_TOKEN_FILE"):
+                self.assertNotIn(k, env)
+            self.assertEqual(env["HUB2_DEPLOY"], "master")
+            self.assertEqual(env["CPLAN_WORKER"], "1")
+
+        # Живой запуск дочернего воркера: ни один HUB2_* сессионный ключ не протекает в процесс claude
+        env_dump = os.path.join(self.home, "child_env.json")
+        script = os.path.join(self.home, "env_claude.py")
+        with open(script, "w", encoding="utf-8") as fh:
+            fh.write(
+                "#!/usr/bin/env python3\n"
+                "import json, os, sys\n"
+                "sys.stdin.read()\n"
+                f"with open({env_dump!r}, 'w', encoding='utf-8') as out:\n"
+                "    json.dump({k: os.environ.get(k) for k in "
+                "('HUB2_TASK', 'HUB2_PLAN_URL', 'HUB2_HOOK_TOKEN_FILE', 'CPLAN_WORKER')}, out)\n"
+                "print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, "
+                "'num_turns': 1, 'total_cost_usd': 0.001, 'result': 'ok'}), flush=True)\n"
+            )
+        os.chmod(script, os.stat(script).st_mode | stat.S_IEXEC)
+        with mock.patch.dict(os.environ, {**dirty, "CPLAN_CLAUDE_BIN": script}):
+            flow.scout(self.dir, ["Проверь окружение дочернего воркера?"], wait=True)
+        with open(env_dump, encoding="utf-8") as fh:
+            leaked = json.load(fh)
+        self.assertIsNone(leaked["HUB2_TASK"])
+        self.assertIsNone(leaked["HUB2_PLAN_URL"])
+        self.assertIsNone(leaked["HUB2_HOOK_TOKEN_FILE"])
+        self.assertEqual(leaked["CPLAN_WORKER"], "1")
 
 
 if __name__ == "__main__":

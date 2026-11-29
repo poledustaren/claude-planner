@@ -60,10 +60,12 @@ DENY_BASH = ("git commit", "git push", "git reset", "git checkout", "git switch"
              "docker compose up", "docker compose down", "docker compose restart",
              "pip install", "npm install", "apt", "pkill", "killall")
 ANTHROPIC_OVERRIDE_ENV = ("ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_MODEL", "ANTHROPIC_SMALL_FAST_MODEL")
+HUB_SCRUB_ENV = ("HUB2_TASK", "HUB2_PLAN_URL", "HUB2_HOOK_TOKEN_FILE")
 SCRUB_ENV = ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_CHILD_SESSION",
              "CLAUDE_PID", "CLAUDE_JOB_DIR", "CLAUDE_EFFORT", "CLAUDE_CODE_MESSAGING_SOCKET",
              "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_CODE_SESSION_ATTENDED", "CLAUDE_CODE_EXECPATH",
              "CLAUDE_CODE_PLUGIN_DIRS",  # чтобы панель прогресса не грузилась в воркеров
+             *HUB_SCRUB_ENV,             # чтобы дочерние воркеры не угоняли сессию Agent Hub родителя
              *ANTHROPIC_OVERRIDE_ENV)    # чтобы прокси/сторонние профили не перехватывали модель тихо
 # Оценочные тарифы USD за 1M токенов (input, output, cache_write, cache_read) для фолбэк-учёта при таймауте/kill.
 MODEL_PRICING = {
@@ -474,9 +476,10 @@ def spawn(root: str, kind: str, tier: str, tag: str, prompt: str, system: str, i
         on_created(job)  # пункт помечается «в работе» до старта процесса: иначе гонка с быстрым воркером
     log = open(os.path.join(jobs_dir(root), job_id, "supervisor.log"), "ab")
     pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    sup_env = {k: v for k, v in os.environ.items() if k not in HUB_SCRUB_ENV}
     proc = subprocess.Popen([sys.executable, "-m", "planner.supervisor", os.path.join(jobs_dir(root), job_id)],
                             cwd=pkg_parent, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                            start_new_session=True, env=os.environ.copy())
+                            start_new_session=True, env=sup_env)
     log.close()
     _CHILDREN.append((job_id, proc))
     _CHILD_PIDS[job_id] = proc.pid
@@ -752,10 +755,31 @@ def table(views: list[dict]) -> str:
     return "\n".join(rows)
 
 
-def wait(root: str, job_ids: list[str] | None, mode: str = "any", timeout: float = 600, progress=None) -> list[dict]:
-    """Ждёт завершения заданий: any — первого, all — всех. Возвращает актуальные задания."""
+HUB_PUSH_INTERVAL = 5.0
+_HUB_TICK_HOOK = None  # регистрируется из flow.py: (root) -> None
+
+
+def wait(root: str, job_ids: list[str] | None, mode: str = "any", timeout: float = 600, progress=None,
+         on_tick=None, tick_interval: float | None = None, poll_interval: float = 1.0) -> list[dict]:
+    """Ждёт завершения заданий: any — первого, all — всех. Возвращает актуальные задания.
+
+    Не чаще раза в tick_interval (по умолчанию HUB_PUSH_INTERVAL ≈ 5s) отправляет живой прогресс
+    в Agent Hub через on_tick(jobs) или _HUB_TICK_HOOK; любые ошибки доставки изолированы.
+    """
     deadline = time.time() + max(1, timeout)
     watch = set(job_ids) if job_ids else {j["id"] for j in active_jobs(root)}
+    interval = HUB_PUSH_INTERVAL if tick_interval is None else max(0.0, float(tick_interval))
+    sleep_s = max(0.01, float(poll_interval))
+    if on_tick is not None:
+        tick_fn = on_tick
+    else:
+        if _HUB_TICK_HOOK is None:
+            try:
+                from . import flow as _flow  # noqa: F401 — регистрирует _HUB_TICK_HOOK
+            except Exception:  # noqa: BLE001
+                pass
+        tick_fn = (lambda _jobs: _HUB_TICK_HOOK(root)) if _HUB_TICK_HOOK is not None else None
+    last_hub = time.monotonic()
     tick = 0
     while True:
         jobs = [j for j in list_jobs(root) if j["id"] in watch]
@@ -767,7 +791,16 @@ def wait(root: str, job_ids: list[str] | None, mode: str = "any", timeout: float
             live = [view(j) for j in jobs if j["status"] in ACTIVE]
             progress(len(done), len(jobs), "; ".join(f"{v['item'] or v['kind']}: {v['status']} шаг {v['steps']} "
                                                      f"{v['last'][:50]}" for v in live)[:300])
-        time.sleep(1.0)
+        if tick_fn is not None:
+            now_m = time.monotonic()
+            if now_m - last_hub >= interval:
+                try:
+                    tick_fn(jobs)
+                except Exception:  # noqa: BLE001 — сбой сети/хаба не должен мешать wait()
+                    pass
+                finally:
+                    last_hub = time.monotonic()
+        time.sleep(sleep_s)
 
 
 def cleanup_session(job: dict) -> None:

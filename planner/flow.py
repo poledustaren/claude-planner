@@ -351,7 +351,9 @@ def run(project_dir: str, item_ids=None, wait: bool | None = None, timeout: int 
         remaining = deadline - time.time()
         if remaining <= 0:
             break
-        jobs = workers.wait(root, sorted(j["id"] for j in active), "any", remaining, progress)
+        _push_hub_state(root)
+        jobs = workers.wait(root, sorted(j["id"] for j in active), "any", remaining, progress,
+                            on_tick=lambda _jobs: _push_hub_state(root))
         finished = [j for j in jobs if j["status"] not in workers.ACTIVE]
         if not finished:
             break
@@ -394,7 +396,8 @@ def jobs(project_dir: str, wait: bool = False, mode: str = "any", timeout: int =
     watched = {j["id"] for j in workers.active_jobs(root)}
     finished = []
     if wait and watched:
-        finished = [j for j in workers.wait(root, sorted(watched), mode, timeout, progress)
+        finished = [j for j in workers.wait(root, sorted(watched), mode, timeout, progress,
+                                            on_tick=lambda _jobs: _push_hub_state(root))
                     if j["status"] not in workers.ACTIVE]
     recent = [j for j in workers.list_jobs(root) if j["status"] in workers.ACTIVE or j["id"] in watched
               or time.time() - j.get("ended", 0) < 900]
@@ -402,7 +405,11 @@ def jobs(project_dir: str, wait: bool = False, mode: str = "any", timeout: int =
     esc_lines = _escalate(root, finished)[0] if has_plan else []
     out = _finished_report(root, finished) + esc_lines
     out.append(workers.table([workers.view(j) for j in recent[-10:]]))
-    return _tail(root, "\n".join(out)) if has_plan else "\n".join(out)
+    if has_plan:
+        return _tail(root, "\n".join(out))
+    if finished:
+        _push_hub_state(root)
+    return "\n".join(out)
 
 
 def verify(project_dir: str, item_ids=None, note: str | None = None) -> str:
@@ -483,9 +490,12 @@ def scout(project_dir: str, questions, wait: bool = True, timeout: int = 300, pr
     core._ensure_dir(root)
     started = [workers.spawn(root, "scout", "scout", f"scout{n}", q.strip(), workers.SYS_SCOUT)
                for n, q in enumerate(questions, 1)]
+    scout_ids = [j["id"] for j in started]
+    _push_hub_state(root, scout_ids=scout_ids)
     if not wait:
-        return "Разведчики запущены: " + ", ".join(j["id"] for j in started) + ". Отчёты: plan_jobs(wait=true, mode=\"all\")."
-    done = workers.wait(root, [j["id"] for j in started], "all", timeout, progress)
+        return "Разведчики запущены: " + ", ".join(scout_ids) + ". Отчёты: plan_jobs(wait=true, mode=\"all\")."
+    done = workers.wait(root, scout_ids, "all", timeout, progress,
+                        on_tick=lambda _jobs: _push_hub_state(root, scout_ids=scout_ids))
     out = []
     for job, question in zip(done, questions):
         v = workers.view(job)
@@ -493,6 +503,7 @@ def scout(project_dir: str, questions, wait: bool = True, timeout: int = 300, pr
         body = v["report"][:REPORT_CAP] or f"отчёта нет: {v['reason'] or 'ещё работает — plan_jobs(wait=true)'}"
         core.atomic_write(core.pdir(root, "scouts", job["id"] + ".md"), f"{head}\n\n{v['report']}\n")
         out.append(f"{head}\n{body}")
+    _push_hub_state(root, scout_ids=scout_ids)
     return "\n\n".join(out)
 
 
@@ -623,10 +634,12 @@ def review(project_dir: str, wait: bool = True, timeout: int = 900, notes: str |
         with core.mutate(root) as plan:
             plan.setdefault("review", {})["job"] = job["id"]
             core.event(plan, "review_start")
+        _push_hub_state(root)
     if job["status"] in workers.ACTIVE:
         if not wait:
             return f"Приёмщик работает: {job['id']}. Результат: plan_review()."
-        (job,) = workers.wait(root, [job["id"]], "all", timeout, progress) or (job,)
+        (job,) = workers.wait(root, [job["id"]], "all", timeout, progress,
+                              on_tick=lambda _jobs: _push_hub_state(root)) or (job,)
         if job["status"] in workers.ACTIVE:
             return f"Приёмщик ещё работает ({job['id']}). Повтори plan_review() позже."
     return _tail(root, "\n".join(x for x in (_collect_review(root, job), _sync_plane(root)) if x))
@@ -694,7 +707,9 @@ def _write_docs(root: str, plan: dict, title: str, notes, client, collection: st
     except outline.OutlineError:
         pass
     job = workers.spawn(root, "docs", "docs", "docs", docs_prompt(root, plan, title, notes, current), workers.SYS_DOCS)
-    (job,) = workers.wait(root, [job["id"]], "all", timeout, progress) or (job,)
+    _push_hub_state(root)
+    (job,) = workers.wait(root, [job["id"]], "all", timeout, progress,
+                          on_tick=lambda _jobs: _push_hub_state(root)) or (job,)
     v = workers.view(job)
     text = re.sub(r"^```(?:markdown|md)?\s*\n|\n```\s*$", "", v["report"].strip())
     if job["status"] != "DONE" or len(text) < 200 or "## " not in text:
@@ -753,11 +768,11 @@ def _evidence(item: dict) -> dict:
     """Последняя запись проверки пункта в форме события хаба."""
     ev = item["evidence"][-1]
     out = {"passed": bool(ev.get("passed")),
-           "label": "; ".join(core.check_label(c) for c in item.get("verify") or [])}
+           "label": "; ".join(core.check_label(c) for c in item.get("verify") or [])[:500]}
     if ev.get("note"):
-        out["note"] = ev["note"]
+        out["note"] = str(ev["note"])[:4000]
     if ev.get("ts"):
-        out["at"] = ev["ts"]
+        out["at"] = str(ev["ts"])[:100]
     return out
 
 
@@ -766,9 +781,85 @@ def _scout(job: dict) -> dict:
     v = workers.view(job)
     out = {"id": job["id"], "question": str(job.get("prompt") or "").strip()[:300],
            "model": v["model"] or "", "status": v["status"], "sec": v["sec"]}
+    if v["steps"]:
+        out["steps"] = v["steps"]
     if v["report"]:
         out["brief"] = v["report"][:1500]
     return out
+
+
+def _scout_event_pair(root: str, scout_ids: list[str] | None = None) -> tuple[dict, dict] | None:
+    """Синтетический план и снимок фазы 1 (разведка) до plan_init или поверх старого finished-плана."""
+    now = time.time()
+    listed = workers.list_jobs(root)
+    wanted = set(scout_ids) if scout_ids else None
+    if wanted is not None:
+        scout_jobs = [j for j in listed if j["kind"] == "scout" and j["id"] in wanted]
+    else:
+        scout_jobs = [j for j in listed if j["kind"] == "scout"
+                      and (j["status"] in workers.ACTIVE or (j.get("ended") or now) >= now - 6 * 3600)]
+    scout_jobs = sorted(scout_jobs, key=lambda j: j.get("started", 0), reverse=True)[:4]
+    if not scout_jobs:
+        return None
+    views = [workers.view(j) for j in scout_jobs]
+    scouts = [_scout(j) for j in scout_jobs]
+    active_cnt = sum(1 for v in views if v["status"] in workers.ACTIVE)
+    project = os.path.basename(root) or root
+    goal = "; ".join(s["question"] for s in scouts if s.get("question"))[:500] or f"Разведка {project}"
+    next_msg = (f"Разведка: работают {active_cnt} из {len(scouts)}." if active_cnt
+                else "Разведка завершена. Дальше: plan_init.")
+    syn_plan = {
+        "status": "active",
+        "hold": "",
+        "items": [],
+        "title": f"Разведка · {project}",
+        "root": root,
+    }
+    snap = {
+        "root": root,
+        "project": project,
+        "title": syn_plan["title"],
+        "status": "active",
+        "phase": "scout",
+        "goal": goal,
+        "updatedAt": core.now(),
+        "done": 0,
+        "total": 0,
+        "hold": "",
+        "isActive": active_cnt > 0,
+        "items": [],
+        "jobs": [{"id": v["job"], "item": "", "kind": v["kind"], "tier": v["tier"],
+                  "model": v["model"] or "", "status": v["status"], "sec": v["sec"], "steps": v["steps"],
+                  "ctxK": v["ctx"] // 1000, "cost": v["cost"], "last": v["last"][:120],
+                  "isRunning": v["status"] in workers.ACTIVE, "report": v["report"][:1500],
+                  "reason": v["reason"]} for v in views],
+        "scouts": scouts,
+        "next": next_msg,
+    }
+    return syn_plan, snap
+
+
+def _push_hub_state(root: str, scout_ids: list[str] | None = None) -> bool:
+    """Отправляет актуальный снимок плана (или Phase-1 разведки до plan_init) в Agent Hub без проброса ошибок."""
+    try:
+        plan = core.load(root, required=False)
+        if plan is not None and plan.get("status") != "finished":
+            if not hub.target(plan):
+                return False
+            return hub.notify(plan, snapshot(root))
+        # До plan_init или поверх закрытого старого плана — шлём Phase-1 scout только для активной сессии Hub.
+        if not hub.target(None):
+            return False
+        pair = _scout_event_pair(root, scout_ids=scout_ids)
+        if pair is None:
+            return False
+        syn_plan, snap = pair
+        return hub.notify(syn_plan, snap)
+    except Exception:  # noqa: BLE001 — сбои сети/хаба не должны влиять на scout()/wait()
+        return False
+
+
+workers._HUB_TICK_HOOK = lambda r: _push_hub_state(r)
 
 
 def _phase(plan: dict, jobs: list, scouts: list) -> str:
@@ -811,18 +902,20 @@ def _review_info(plan: dict, listed: list) -> dict | None:
     else:
         status = "pending"
     issues = []
-    for iss in (last.get("issues") or [])[:20]:
+    for iss in (last.get("issues") or [])[:50]:
         if not isinstance(iss, dict):
             continue
-        one = {"severity": iss.get("severity") or "", "problem": iss.get("problem") or ""}
+        one = {"severity": str(iss.get("severity") or "")[:100],
+               "problem": str(iss.get("problem") or "")[:4000]}
         if iss.get("item_id"):
-            one["itemId"] = iss["item_id"]
+            one["itemId"] = str(iss["item_id"])[:200]
         if iss.get("file"):
-            one["file"] = iss["file"]
-        if iss.get("line"):
-            one["line"] = iss["line"]
+            one["file"] = str(iss["file"])[:1000]
+        if iss.get("line") not in (None, ""):
+            line = iss["line"]
+            one["line"] = line if (not isinstance(line, bool) and isinstance(line, (int, float))) else str(line)[:100]
         if iss.get("fix"):
-            one["fix"] = iss["fix"]
+            one["fix"] = str(iss["fix"])[:4000]
         issues.append(one)
     return {
         "status": status,
