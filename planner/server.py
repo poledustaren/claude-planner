@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import threading
 import traceback
@@ -17,6 +18,64 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
 from planner import core, flow  # noqa: E402
 
 VERSION = "1.4.0"
+_PKG_DIR = os.path.dirname(os.path.realpath(__file__))
+_REPO_DIR = os.path.dirname(_PKG_DIR)
+
+
+def _code_mtime() -> float:
+    best = 0.0
+    try:
+        for name in os.listdir(_PKG_DIR):
+            if name.endswith(".py"):
+                try:
+                    best = max(best, os.path.getmtime(os.path.join(_PKG_DIR, name)))
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return best
+
+
+def _git_sha() -> str:
+    try:
+        res = subprocess.run(["git", "-C", _REPO_DIR, "rev-parse", "--short", "HEAD"],
+                             capture_output=True, text=True, timeout=2)
+        return res.stdout.strip() if res.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+_LOADED_MTIME = _code_mtime()
+_LOADED_SHA = _git_sha()
+_LOADED_AT = core.now()
+_STALE_LOGGED = False
+
+
+def code_info() -> dict:
+    disk_mtime = _code_mtime()
+    return {
+        "version": VERSION,
+        "codeSha": _LOADED_SHA,
+        "loadedMtime": round(_LOADED_MTIME, 3),
+        "diskMtime": round(disk_mtime, 3),
+        "loadedAt": _LOADED_AT,
+        "pid": os.getpid(),
+        "stale": disk_mtime > _LOADED_MTIME + 0.001,
+    }
+
+
+def stale_code_warning() -> str:
+    global _STALE_LOGGED
+    disk_mtime = _code_mtime()
+    if disk_mtime <= _LOADED_MTIME + 0.001:
+        return ""
+    msg = (f"⚠ MCP-сервер planner (PID {os.getpid()}, sha={_LOADED_SHA or '?'}, загружен {_LOADED_AT[:19]}) "
+           f"устарел: файлы planner/*.py на диске новее ({round(disk_mtime, 1)} > {round(_LOADED_MTIME, 1)}) — "
+           "перезапусти MCP-сессию.")
+    if not _STALE_LOGGED:
+        _STALE_LOGGED = True
+        log_error(msg)
+    return msg
 DIRP = {"type": "string", "description": "Абсолютный путь к папке проекта"}
 IDS = {"type": "array", "items": {"type": "string"}}
 DEPLOY_PROPS = {
@@ -218,6 +277,9 @@ def call_tool(req_id, params: dict) -> None:
     except Exception as exc:  # noqa: BLE001 — сервер не должен падать от одного вызова
         log_error(f"{name}: {traceback.format_exc()}")
         text, is_error = f"Внутренняя ошибка planner ({type(exc).__name__}: {exc}). Лог: ~/.cache/claude-planner/server.log", True
+    warn = stale_code_warning()
+    if warn:
+        text = f"{text}\n\n{warn}" if text else warn
     send({"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": text}], "isError": is_error}})
 
 
@@ -225,9 +287,12 @@ def handle(msg: dict) -> None:
     method, req_id = msg.get("method"), msg.get("id")
     if method == "initialize":
         proto = (msg.get("params") or {}).get("protocolVersion") or "2024-11-05"
+        info = code_info()
         send({"jsonrpc": "2.0", "id": req_id, "result": {
             "protocolVersion": proto, "capabilities": {"tools": {}},
-            "serverInfo": {"name": "planner", "version": VERSION},
+            "serverInfo": {"name": "planner", "version": VERSION,
+                           "codeSha": info["codeSha"], "loadedMtime": info["loadedMtime"],
+                           "loadedAt": info["loadedAt"], "pid": info["pid"]},
             "instructions": "Планер с доказательной приёмкой и воркерами Claude. Протокол — скилл planner. "
                             "Цикл: plan_scout? → plan_init → plan_run (в цикле) → plan_verify (main) → "
                             "plan_review → wiki_publish → plan_finish. Состояние после компактации — plan_show."}})

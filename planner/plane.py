@@ -145,13 +145,71 @@ def _meta_path(root: str) -> str:
     return core.pdir(root, "meta.json")
 
 
+def _agy_outline_docs(root: str) -> list:
+    """Ссылки на Outline из паспорта agy-planner (.planner/project_meta.json), чтобы не затирать их при синке."""
+    try:
+        with open(os.path.join(root, ".planner", "project_meta.json"), encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return []
+    if not isinstance(data, dict) or not isinstance(data.get("outline_docs"), list):
+        return []
+    return [d for d in data["outline_docs"] if isinstance(d, dict) and d.get("url")]
+
+
+def _merge_docs(*lists) -> list:
+    docs, seen = [], set()
+    for seq in lists:
+        for d in seq or ():
+            if not isinstance(d, dict):
+                continue
+            url = str(d.get("url") or "").strip()
+            if not url or url in seen:
+                continue
+            seen.add(url)
+            docs.append({"title": d.get("title") or url, "url": url, "mode": d.get("mode")})
+    return docs
+
+
+_OUTLINE_SEC_RE = re.compile(r"Документация\s+в\s+Outline\s+Wiki</h[1-6]>(.*?)(?=<h[1-6]\b|$)", re.I | re.S)
+_ANCHOR_RE = re.compile(r"""<a\b[^>]*\bhref=["']([^"']+)["'][^>]*>(.*?)</a>""", re.I | re.S)
+_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def _extract_remote_docs(page_html_str: str) -> list:
+    """Извлекает существующие ссылки на Outline со страницы-паспорта Plane, чтобы PATCH не сносил доки другого планера."""
+    if not page_html_str:
+        return []
+    found = []
+    sec = _OUTLINE_SEC_RE.search(page_html_str)
+    if sec:
+        for url, inner in _ANCHOR_RE.findall(sec.group(1)):
+            url = html.unescape(url).strip()
+            title = html.unescape(_TAG_RE.sub("", inner)).strip() or url
+            if url.startswith(("http://", "https://")):
+                found.append({"title": title, "url": url, "mode": None})
+    for url, inner in _ANCHOR_RE.findall(page_html_str):
+        url = html.unescape(url).strip()
+        if "/doc/" in url and url.startswith(("http://", "https://")):
+            title = html.unescape(_TAG_RE.sub("", inner)).strip() or url
+            found.append({"title": title, "url": url, "mode": None})
+    return _merge_docs(found)
+
+
 def load_meta(root: str) -> dict:
-    for path in (_meta_path(root), os.path.join(root, ".planner", "project_meta.json")):
+    primary = _meta_path(root)
+    agy_path = os.path.join(root, ".planner", "project_meta.json")
+    for path in (primary, agy_path):
         try:
             with open(path, encoding="utf-8") as fh:
                 data = json.load(fh)
             if isinstance(data, dict):
-                data.pop("plane_page_html_sha1", None) if path != _meta_path(root) else None
+                if path != primary:
+                    data.pop("plane_page_html_sha1", None)
+                else:
+                    agy_docs = _agy_outline_docs(root)
+                    if agy_docs:
+                        data["outline_docs"] = _merge_docs(data.get("outline_docs"), agy_docs)
                 return data
         except (OSError, ValueError):
             continue
@@ -257,6 +315,9 @@ def page_html(root: str, plan: dict | None, meta: dict) -> str:
 def sync_page(cl: Client, project_id: str, root: str, plan: dict | None, meta: dict) -> str:
     """Создаёт или обновляет страницу-паспорт. Возвращает id страницы."""
     title = f"{PAGE_TITLE_PREFIX} · {os.path.basename(root)}"
+    agy_docs = _agy_outline_docs(root)
+    if agy_docs:
+        meta["outline_docs"] = _merge_docs(meta.get("outline_docs"), agy_docs)
     body = page_html(root, plan, meta)
     digest = hashlib.sha1(f"{title}\n{body}".encode("utf-8")).hexdigest()
     saved = meta.get("plane_page_id")
@@ -264,7 +325,27 @@ def sync_page(cl: Client, project_id: str, root: str, plan: dict | None, meta: d
         return str(saved)
     payload, page = {"name": title, "description_html": body}, None
     base = cl.ws(f"projects/{project_id}/pages/")
+
+    def _merge_remote(remote_obj) -> None:
+        nonlocal body, digest, payload
+        if not isinstance(remote_obj, dict):
+            return
+        remote_docs = _extract_remote_docs(str(remote_obj.get("description_html") or ""))
+        if not remote_docs:
+            return
+        cur_docs = all_docs(plan, meta)
+        merged = _merge_docs(cur_docs, remote_docs)
+        if len(merged) > len(cur_docs):
+            meta["outline_docs"] = merged
+            body = page_html(root, plan, meta)
+            digest = hashlib.sha1(f"{title}\n{body}".encode("utf-8")).hexdigest()
+            payload = {"name": title, "description_html": body}
+
     if saved:
+        try:
+            _merge_remote(cl.call("GET", f"{base}{saved}/"))
+        except PlaneError:
+            pass
         try:
             page = cl.call("PATCH", f"{base}{saved}/", payload)
         except PlaneError:
@@ -273,8 +354,17 @@ def sync_page(cl: Client, project_id: str, root: str, plan: dict | None, meta: d
         pages = cl.results(cl.call("GET", base))
         # в общем проекте у каждой папки свой паспорт: чужую страницу не перезаписываем
         target = next((p for p in pages if p.get("name") == title), None)
-        page = (cl.call("PATCH", f"{base}{target['id']}/", payload) if target
-                else cl.call("POST", base, {**payload, "access": 0})) or {}
+        if target:
+            if target.get("description_html"):
+                _merge_remote(target)
+            else:
+                try:
+                    _merge_remote(cl.call("GET", f"{base}{target['id']}/"))
+                except PlaneError:
+                    pass
+            page = cl.call("PATCH", f"{base}{target['id']}/", payload) or {}
+        else:
+            page = cl.call("POST", base, {**payload, "access": 0}) or {}
     if not page.get("id"):
         raise PlaneError("Plane не вернул id страницы-паспорта (включён ли Pages API?)")
     meta["plane_page_id"], meta["plane_page_html_sha1"] = str(page["id"]), digest

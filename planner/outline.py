@@ -73,6 +73,7 @@ class Outline:
     def __init__(self, url: str, token: str, post=None, timeout: int = 30):
         self.url, self.token, self.timeout = url.rstrip("/"), token, timeout
         self.post = post or self._http_post
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     def _http_post(self, method: str, payload: dict) -> dict:
         req = urllib.request.Request(
@@ -80,7 +81,7 @@ class Outline:
             headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json",
                      "Accept": "application/json"})
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            with self._opener.open(req, timeout=self.timeout) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             raise OutlineError(f"Outline {method}: HTTP {exc.code}: "

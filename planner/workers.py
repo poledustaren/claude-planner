@@ -8,6 +8,8 @@ review — приёмщик; docs — Haiku, пишет страницу док�
 """
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
 import os
 import re
@@ -35,22 +37,40 @@ DEFAULT_TIERS = {
 EPHEMERAL_KINDS = ("scout", "review", "docs")
 ACTIVE = ("QUEUED", "RUNNING", "VERIFYING", "VERIFY_WAIT")
 EDITING = ("QUEUED", "RUNNING")
+READ_GIT_SUBS = ("log", "diff", "show", "status", "blame", "ls-files", "grep",
+                 "rev-parse", "merge-base", "branch --show-current", "branch -a")
 READ_BASH = ("rg", "fd", "ls", "wc", "bat", "cat", "head", "tail", "sed -n", "tree", "stat", "file", "jq",
-             "dirname", "basename", "realpath", "ast-grep", "codegraph", "git log", "git diff", "git show",
-             "git status", "git blame", "git ls-files", "git grep", "git rev-parse", "git merge-base",
-             "git branch --show-current", "git branch -a")
+             "dirname", "basename", "realpath", "ast-grep", "codegraph",
+             *(f"git {sub}" for sub in READ_GIT_SUBS))
+READ_BASH_GIT_C = tuple(pat for sub in READ_GIT_SUBS for pat in (f"git -C * {sub}", f"git -C * {sub} *"))
+READ_MUTATING_GIT_SUBS = ("commit", "push", "reset", "checkout", "switch", "restore", "clean",
+                          "rebase", "merge", "add", "rm", "stash", "worktree", "tag",
+                          "branch -d", "branch -D", "branch -m", "branch -M", "branch --delete")
+READ_DENY_BASH = (
+    *(f"git {sub}:*" for sub in READ_MUTATING_GIT_SUBS),
+    *(pat for sub in READ_MUTATING_GIT_SUBS for pat in (f"git -C * {sub}", f"git -C * {sub} *")),
+)
 DENY_BASH = ("git commit", "git push", "git reset", "git checkout", "git switch", "git worktree",
              "git branch -d", "git branch -D", "git branch -m", "git branch -M", "git branch -c", "git branch -C",
              "git branch --delete", "git branch --move", "git branch --copy",
-             "git restore", "git stash", "git clean",
+             "git restore", "git stash push", "git stash pop", "git stash apply", "git stash drop",
+             "git stash clear", "git stash save", "git clean",
              "git rebase", "git merge", "sudo", "ssh", "scp", "rsync", "systemctl", "kubectl",
              "docker push", "docker rm", "docker rmi", "docker stop", "docker kill", "docker system",
              "docker compose up", "docker compose down", "docker compose restart",
              "pip install", "npm install", "apt", "pkill", "killall")
+ANTHROPIC_OVERRIDE_ENV = ("ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_MODEL", "ANTHROPIC_SMALL_FAST_MODEL")
 SCRUB_ENV = ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_CHILD_SESSION",
              "CLAUDE_PID", "CLAUDE_JOB_DIR", "CLAUDE_EFFORT", "CLAUDE_CODE_MESSAGING_SOCKET",
              "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_CODE_SESSION_ATTENDED", "CLAUDE_CODE_EXECPATH",
-             "CLAUDE_CODE_PLUGIN_DIRS")  # последнее — чтобы панель прогресса не грузилась в воркеров
+             "CLAUDE_CODE_PLUGIN_DIRS",  # чтобы панель прогресса не грузилась в воркеров
+             *ANTHROPIC_OVERRIDE_ENV)    # чтобы прокси/сторонние профили не перехватывали модель тихо
+# Оценочные тарифы USD за 1M токенов (input, output, cache_write, cache_read) для фолбэк-учёта при таймауте/kill.
+MODEL_PRICING = {
+    "haiku": (1.0, 5.0, 1.25, 0.10),
+    "sonnet": (3.0, 15.0, 3.75, 0.30),
+    "opus": (15.0, 75.0, 18.75, 1.50),
+}
 
 COMMON_RULES = (
     "Локализуй до чтения: rg -n, затем Read с offset/limit. Файл длиннее 400 строк целиком не читай. "
@@ -169,7 +189,10 @@ def build_cmd(job: dict, resume: bool) -> list[str]:
         cmd += ["--session-id", job["session_id"]]
     if tier["mode"] == "read":
         cmd += ["--tools", "Read,Grep,Glob,Bash",
-                "--allowedTools", "Read", "Grep", "Glob", *[f"Bash({c}:*)" for c in READ_BASH]]
+                "--allowedTools", "Read", "Grep", "Glob",
+                *[f"Bash({c}:*)" for c in READ_BASH],
+                *[f"Bash({p})" for p in READ_BASH_GIT_C],
+                "--disallowedTools", *[f"Bash({p})" for p in READ_DENY_BASH]]
     else:
         cmd += ["--tools", "Read,Grep,Glob,Bash,Edit,Write",
                 "--allowedTools", "Read", "Grep", "Glob", "Bash", *edit_rules(job),
@@ -183,7 +206,10 @@ def build_cmd(job: dict, resume: bool) -> list[str]:
 
 
 def child_env() -> dict:
-    env = {k: v for k, v in os.environ.items() if k not in SCRUB_ENV}
+    scrub = set(SCRUB_ENV)
+    if os.environ.get("CPLAN_ALLOW_CUSTOM_ANTHROPIC_ENV") == "1":
+        scrub -= set(ANTHROPIC_OVERRIDE_ENV)
+    env = {k: v for k, v in os.environ.items() if k not in scrub}
     env["CPLAN_WORKER"] = "1"
     return env
 
@@ -289,6 +315,22 @@ def job_path(root: str, job_id: str) -> str:
     return os.path.join(jobs_dir(root), job_id, "job.json")
 
 
+def job_lock_path(root: str, job_id: str) -> str:
+    return os.path.join(jobs_dir(root), job_id, "job.lock")
+
+
+@contextlib.contextmanager
+def job_locked(root: str, job_id: str):
+    lp = job_lock_path(root, job_id)
+    os.makedirs(os.path.dirname(lp), exist_ok=True)
+    with open(lp, "a+", encoding="utf-8") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
 def read_job(root: str, job_id: str) -> dict | None:
     try:
         with open(job_path(root, job_id), encoding="utf-8") as fh:
@@ -297,41 +339,91 @@ def read_job(root: str, job_id: str) -> dict | None:
         return None
 
 
-def write_job(job: dict) -> None:
+def _write_job_unlocked(job: dict) -> None:
     core.atomic_write(job_path(job["root"], job["id"]), json.dumps(job, ensure_ascii=False, indent=1))
+
+
+def write_job(job: dict) -> None:
+    with job_locked(job["root"], job["id"]):
+        _write_job_unlocked(job)
+
+
+def update_job(root: str, job_id: str, fn=None, **fields) -> dict | None:
+    """Атомарное чтение-изменение-запись job.json под flock(job.lock)."""
+    with job_locked(root, job_id):
+        fresh = read_job(root, job_id)
+        if fresh is None:
+            return None
+        if fn is not None and fn(fresh) is False:
+            return fresh
+        if fields:
+            fresh.update(fields)
+        _write_job_unlocked(fresh)
+        return fresh
 
 
 def _alive(pid) -> bool:
     try:
-        os.kill(int(pid), 0)
+        p = int(pid)
+        if p <= 0:
+            return False
+        os.kill(p, 0)
         return True
     except (OSError, TypeError, ValueError):
         return False
 
 
+def _job_pid(job: dict) -> int:
+    for key in ("supervisor_pid", "pid"):
+        val = job.get(key)
+        try:
+            p = int(val)
+            if p > 0:
+                return p
+        except (TypeError, ValueError):
+            pass
+    return 0
+
+
 def reap(job: dict) -> dict:
     """Надзиратель умер, а статус ещё активный — фиксируем честный провал."""
-    if job["status"] in ACTIVE and job.get("supervisor_pid") and not _alive(job["supervisor_pid"]) \
-            and time.time() - job.get("started", 0) > 5:
-        fresh = read_job(job["root"], job["id"]) or job
-        if fresh["status"] in ACTIVE:
-            fresh.update(status="FAILED", reason="надзиратель воркера умер", ended=time.time())
-            write_job(fresh)
-            if fresh.get("item_id"):
-                try:
-                    core.set_status(fresh["root"], fresh["item_id"], "failed", "воркер оборвался", job=fresh["id"])
-                except core.PlanError:
-                    pass
+    pid = _job_pid(job)
+    if job["status"] in ACTIVE and pid and not _alive(pid) and time.time() - job.get("started", 0) > 5:
+        transitioned = False
+
+        def _mark_dead(fresh: dict) -> bool:
+            nonlocal transitioned
+            fpid = _job_pid(fresh)
+            if fresh["status"] in ACTIVE and fpid and not _alive(fpid):
+                fresh.update(status="FAILED", reason="надзиратель воркера умер", ended=time.time())
+                transitioned = True
+                return True
+            return False
+
+        fresh = update_job(job["root"], job["id"], _mark_dead) or job
+        if transitioned and fresh.get("item_id"):
+            try:
+                core.set_status(fresh["root"], fresh["item_id"], "failed", "воркер оборвался",
+                                job=fresh["id"], expected_job=fresh["id"])
+            except core.PlanError:
+                pass
         return fresh
     return job
 
 
-_CHILDREN: list[subprocess.Popen] = []
+_CHILDREN: list[tuple[str, subprocess.Popen]] = []
+_CHILD_PIDS: dict[str, int] = {}
 
 
 def _reap_children() -> None:
     """Собирает завершившихся надзирателей, иначе они висят зомби и выглядят живыми."""
-    _CHILDREN[:] = [p for p in _CHILDREN if p.poll() is None]
+    alive = []
+    for jid, proc in _CHILDREN:
+        if proc.poll() is None:
+            alive.append((jid, proc))
+        else:
+            _CHILD_PIDS.pop(jid, None)
+    _CHILDREN[:] = alive
 
 
 def list_jobs(root: str) -> list[dict]:
@@ -386,35 +478,58 @@ def spawn(root: str, kind: str, tier: str, tag: str, prompt: str, system: str, i
                             cwd=pkg_parent, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                             start_new_session=True, env=os.environ.copy())
     log.close()
-    _CHILDREN.append(proc)
-    job["supervisor_pid"] = proc.pid
-    fresh = read_job(root, job_id) or job
-    fresh["supervisor_pid"] = proc.pid
-    write_job(fresh)
-    return fresh
+    _CHILDREN.append((job_id, proc))
+    _CHILD_PIDS[job_id] = proc.pid
+    # supervisor_pid пишет сам supervisor.py под job.lock, чтобы родитель не перетирал job.json в гонке
+    return {**job, "supervisor_pid": proc.pid}
 
 
 def kill(root: str, job: dict, reason: str = "остановлен оркестратором") -> dict:
-    if job["status"] in ACTIVE and job.get("supervisor_pid"):
+    cur = read_job(root, job["id"]) or job
+    pid = _job_pid(cur) or _CHILD_PIDS.get(job["id"], 0)
+    if cur["status"] in ACTIVE and pid:
         try:
-            os.killpg(int(job["supervisor_pid"]), signal.SIGTERM)
-        except (OSError, ValueError):
-            pass
+            os.killpg(pid, signal.SIGTERM)
+        except OSError:
+            with contextlib.suppress(OSError):
+                os.kill(pid, signal.SIGTERM)
         for _ in range(30):
-            if not _alive(job["supervisor_pid"]):
+            _reap_children()
+            if not _alive(pid):
                 break
             time.sleep(0.1)
         else:
             try:
-                os.killpg(int(job["supervisor_pid"]), signal.SIGKILL)
-            except (OSError, ValueError):
-                pass
-    fresh = read_job(root, job["id"]) or job
-    if fresh["status"] in ACTIVE:
-        fresh.update(status="KILLED", reason=reason, ended=time.time())
-        write_job(fresh)
-        if fresh.get("item_id"):
-            core.set_status(root, fresh["item_id"], "failed", reason, job=fresh["id"])
+                os.killpg(pid, signal.SIGKILL)
+            except OSError:
+                with contextlib.suppress(OSError):
+                    os.kill(pid, signal.SIGKILL)
+            time.sleep(0.05)
+            _reap_children()
+    tel = telemetry(root, job["id"])
+    transitioned = False
+
+    def _mark_killed(fresh: dict) -> bool:
+        nonlocal transitioned
+        if fresh["status"] in ACTIVE:
+            fresh.update(status="KILLED", reason=reason, ended=time.time())
+            if tel.get("actual_model"):
+                fresh["actual_model"] = tel["actual_model"]
+            if tel.get("cost") or tel.get("out_tokens") or tel.get("in_tokens"):
+                fresh["cost_usd"] = round(tel["cost"], 6)
+                fresh["cost_estimated"] = bool(tel.get("cost_estimated"))
+                fresh["tokens"] = {"in": tel["in_tokens"], "out": tel["out_tokens"],
+                                   "cache_read": tel["cache_read_tokens"], "cache_create": tel["cache_create_tokens"]}
+            transitioned = True
+            return True
+        return False
+
+    fresh = update_job(root, job["id"], _mark_killed) or cur
+    if transitioned and fresh.get("item_id"):
+        try:
+            core.set_status(root, fresh["item_id"], "failed", reason, job=fresh["id"], expected_job=fresh["id"])
+        except core.PlanError:
+            pass
     return fresh
 
 
@@ -437,9 +552,35 @@ _TRAIL_CAP = 250
 
 
 def _empty_tel() -> dict:
-    return {"v": 1, "offset": 0, "steps": 0, "last": "", "out_tokens": 0, "ctx": 0, "touched": [], "text": "",
-            "structured": None, "cost": 0.0, "turns": 0, "finished": False, "is_error": False, "denials": 0,
-            "trail": [], "seen": []}
+    return {"v": 2, "offset": 0, "steps": 0, "last": "", "out_tokens": 0, "in_tokens": 0,
+            "cache_read_tokens": 0, "cache_create_tokens": 0, "ctx": 0, "touched": [], "text": "",
+            "actual_model": "", "structured": None, "cost": 0.0, "cost_estimated": False,
+            "turns": 0, "finished": False, "is_error": False, "denials": 0, "trail": [], "seen": []}
+
+
+def estimate_cost(model: str | None, in_tokens: int, out_tokens: int,
+                  cache_create_tokens: int = 0, cache_read_tokens: int = 0) -> float:
+    """Оценка стоимости по usage-токенам из assistant-событий, когда result-событие не пришло (таймаут/kill)."""
+    m = (model or "").lower()
+    if "haiku" in m:
+        p_in, p_out, p_cw, p_cr = MODEL_PRICING["haiku"]
+    elif "opus" in m:
+        p_in, p_out, p_cw, p_cr = MODEL_PRICING["opus"]
+    else:
+        p_in, p_out, p_cw, p_cr = MODEL_PRICING["sonnet"]
+    return (in_tokens * p_in + out_tokens * p_out
+            + cache_create_tokens * p_cw + cache_read_tokens * p_cr) / 1_000_000.0
+
+
+def model_mismatch(requested: str | None, actual: str | None) -> str:
+    """Предупреждение, если фактическая модель из stream.jsonl не совпадает с запрошенной тиром."""
+    req = (requested or "").strip().lower()
+    act = (actual or "").strip().lower()
+    if not req or not act:
+        return ""
+    if req == act or req in act or act in req:
+        return ""
+    return f"МОДЕЛЬ ПОДМЕНЕНА: запрошена {requested}, фактически {actual}"
 
 
 def _consume_line(st: dict, seen: set, line: str) -> None:
@@ -448,17 +589,28 @@ def _consume_line(st: dict, seen: set, line: str) -> None:
     except ValueError:
         return
     kind = d.get("type")
-    if kind == "assistant":
+    if kind == "system":
+        if d.get("subtype") == "init" and d.get("model"):
+            st["actual_model"] = str(d["model"]).strip()
+    elif kind == "assistant":
         msg = d.get("message") or {}
+        if msg.get("model") and not st.get("actual_model"):
+            st["actual_model"] = str(msg["model"]).strip()
         u = msg.get("usage") or {}
         mid = msg.get("id")
         if mid not in seen:
             seen.add(mid)
             if mid is not None:
                 st["seen"].append(mid)
-            st["out_tokens"] += u.get("output_tokens") or 0
-            st["ctx"] = max(st["ctx"], sum(u.get(k) or 0 for k in ("input_tokens", "cache_read_input_tokens",
-                                                                   "cache_creation_input_tokens")))
+            in_tok = u.get("input_tokens") or 0
+            cache_read = u.get("cache_read_input_tokens") or 0
+            cache_create = u.get("cache_creation_input_tokens") or 0
+            out_tok = u.get("output_tokens") or 0
+            st["in_tokens"] += in_tok
+            st["cache_read_tokens"] += cache_read
+            st["cache_create_tokens"] += cache_create
+            st["out_tokens"] += out_tok
+            st["ctx"] = max(st["ctx"], in_tok + cache_read + cache_create)
         for b in msg.get("content") or []:
             if not isinstance(b, dict):
                 continue
@@ -475,7 +627,10 @@ def _consume_line(st: dict, seen: set, line: str) -> None:
     elif kind == "result":
         st["finished"] = True
         st["is_error"] = bool(d.get("is_error")) or d.get("subtype") != "success"
-        st["cost"] = max(st["cost"], d.get("total_cost_usd") or 0.0)
+        raw_cost = d.get("total_cost_usd")
+        if isinstance(raw_cost, (int, float)) and raw_cost > 0:
+            st["cost"] = max(st["cost"], float(raw_cost))
+            st["cost_estimated"] = False
         st["turns"] += d.get("num_turns") or 0
         st["denials"] += len(d.get("permission_denials") or [])
         if isinstance(d.get("result"), str) and d["result"].strip():
@@ -497,7 +652,7 @@ def telemetry(root: str, job_id: str, trail: int = 0) -> dict:
     try:
         with open(cp, encoding="utf-8") as fh:
             cached = json.load(fh)
-        if isinstance(cached, dict) and cached.get("v") == 1 and 0 <= int(cached.get("offset", -1)) <= size:
+        if isinstance(cached, dict) and cached.get("v") == 2 and 0 <= int(cached.get("offset", -1)) <= size:
             st = cached
     except (OSError, ValueError, TypeError):
         st = None
@@ -530,6 +685,12 @@ def telemetry(root: str, job_id: str, trail: int = 0) -> dict:
             pass
     touched = [os.path.relpath(p, root) if p.startswith(root + os.sep) else p for p in st["touched"]]
     out = {k: st[k] for k in st if k not in ("v", "offset", "seen")}
+    if out["cost"] == 0.0 and (out["in_tokens"] or out["out_tokens"]
+                               or out["cache_read_tokens"] or out["cache_create_tokens"]):
+        model_hint = out.get("actual_model") or (read_job(root, job_id) or {}).get("model")
+        out["cost"] = estimate_cost(model_hint, out["in_tokens"], out["out_tokens"],
+                                    out["cache_create_tokens"], out["cache_read_tokens"])
+        out["cost_estimated"] = True
     out["touched"] = touched
     out["trail"] = st["trail"][-trail:] if trail else []
     return out
@@ -559,10 +720,16 @@ def out_of_scope(item: dict, touched: list[str], root: str | None = None) -> lis
 def view(job: dict, trail: int = 0) -> dict:
     t = telemetry(job["root"], job["id"], trail)
     end = job.get("ended") or time.time()
+    actual_model = job.get("actual_model") or t.get("actual_model") or ""
+    mismatch = model_mismatch(job.get("model"), actual_model)
     return {"job": job["id"], "item": job.get("item_id"), "kind": job["kind"], "tier": job["tier"],
-            "model": job.get("model"), "status": job["status"], "reason": job.get("reason", ""),
+            "model": job.get("model"), "actual_model": actual_model, "model_mismatch": mismatch,
+            "status": job["status"], "reason": job.get("reason", ""),
             "sec": int(end - job.get("started", end)), "steps": t["steps"], "last": t["last"],
-            "out_tokens": t["out_tokens"], "ctx": t["ctx"], "cost": round(t["cost"], 4),
+            "out_tokens": t["out_tokens"], "in_tokens": t["in_tokens"],
+            "cache_read_tokens": t["cache_read_tokens"], "cache_create_tokens": t["cache_create_tokens"],
+            "ctx": t["ctx"], "cost": round(t["cost"], 4), "cost_estimated": bool(t.get("cost_estimated")),
+            "turns": t["turns"], "denials": t["denials"],
             "fix_round": job.get("fix_round", 0), "touched": t["touched"],
             "out_of_scope": job.get("out_of_scope") or [], "report": t["text"], "structured": t["structured"],
             "trail": t["trail"]}
@@ -575,9 +742,11 @@ def table(views: list[dict]) -> str:
     for v in views:
         what = f"пункт {v['item']}" if v["item"] else v["kind"]
         tail = v["reason"] if v["status"] in ("FAILED", "KILLED") and v["reason"] else v["last"]
+        cost_str = f"~${v['cost']}" if v.get("cost_estimated") and v["cost"] else f"${v['cost']}"
         rows.append(f"- {v['job']} | {what} | {v['tier']} ({v['model']}) | {v['status']}"
                     + (f" (доработка {v['fix_round']})" if v["fix_round"] else "")
-                    + f" | {v['sec']}s, шагов {v['steps']}, ctx {v['ctx'] // 1000}k, ${v['cost']}"
+                    + f" | {v['sec']}s, шагов {v['steps']}, ctx {v['ctx'] // 1000}k, {cost_str}"
+                    + (f" | ⚠ {v['model_mismatch']}" if v.get("model_mismatch") else "")
                     + (f" | {tail[:100]}" if tail else "")
                     + (f" | ВНЕ ПУНКТА: {', '.join(v['out_of_scope'][:4])}" if v["out_of_scope"] else ""))
     return "\n".join(rows)

@@ -90,7 +90,7 @@ def hook_entries() -> list[tuple[str, dict]]:
     return [("PreToolUse", {"matcher": "Read", "hooks": [cmd("read_cap")]}),
             ("PreToolUse", {"matcher": "mcp__planner__.*", "hooks": [cmd("agent_gate")]}),
             ("PreToolUse", {"matcher": "Edit|Write|MultiEdit|NotebookEdit", "hooks": [cmd("plan_gate")]}),
-            ("PostToolUse", {"matcher": "mcp__planner__.*|Edit|Write", "hooks": [cmd("track")]}),
+            ("PostToolUse", {"matcher": "mcp__planner__.*|Edit|Write|MultiEdit|NotebookEdit", "hooks": [cmd("track")]}),
             ("UserPromptSubmit", {"hooks": [cmd("prompt")]}),
             ("Stop", {"hooks": [cmd("stop")]}),
             ("SubagentStart", {"hooks": [cmd("subagent")]})]

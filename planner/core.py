@@ -47,7 +47,10 @@ CODE_EXT = {".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".cs", ".go", "
             ".gd", ".php", ".rb", ".c", ".cc", ".cpp", ".h", ".hpp", ".swift", ".vue", ".svelte",
             ".scala", ".dart", ".sh", ".sql"}
 _TRIVIAL = re.compile(r"(?:true|:|exit(?:\s+0)?|echo(?:\s.*)?|/(?:usr/)?bin/true|ls(?:\s.*)?|pwd)", re.S)
-_SWALLOW = re.compile(r"\|\|\s*(?:true|:|exit\s+0|echo\b[^|&;]*)\s*$")
+_SWALLOW = re.compile(
+    r"\|\|\s*(?:true|:|exit\s+0|echo\b[^|&;\n]*)(?=\s*(?:$|&&|\|\||;|\||\)|\n))"
+    r"|(?:;|\n)\s*(?:true|:|exit\s+0)(?=\s*(?:$|;|\n|\)|&&|\|\|))"
+)
 
 
 class PlanError(Exception):
@@ -92,10 +95,15 @@ def pdir(root: str, *parts: str) -> str:
 
 def atomic_write(path: str, text: str) -> None:
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = f"{path}.tmp.{os.getpid()}.{id(text) & 0xffff}"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        fh.write(text)
-    os.replace(tmp, path)
+    tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}.{id(text) & 0xffff}"
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+        raise
 
 
 def _ensure_dir(root: str) -> None:
@@ -186,7 +194,9 @@ def review_approved(plan: dict) -> bool:
 
 
 def review_stuck(plan: dict) -> bool:
-    rejected = [r for r in review_rounds(plan) if r.get("verdict") == "rejected"]
+    rounds = review_rounds(plan)
+    last_approved = max((i for i, r in enumerate(rounds) if r.get("verdict") == "approved"), default=-1)
+    rejected = [r for r in rounds[last_approved + 1:] if r.get("verdict") == "rejected"]
     return len(rejected) >= MAX_REVIEW_ROUNDS and not review_approved(plan)
 
 
@@ -392,9 +402,14 @@ def build_item(raw, item_id: str, root: str) -> dict:
                         "пересечений между параллельными воркерами).")
     touches_code = any(os.path.splitext(p)[1].lower() in CODE_EXT for p in
                        (f[4:] if f.startswith("new:") else f for f in files))
-    if touches_code and not light and not any(c["type"] in ("cmd", "http", "node") for c in checks):
-        raise PlanError(f"{where}: пункт правит код, а проверки только смотрят, что файл есть. Добавь cmd "
-                        "(тест, сборка, запуск) или http.")
+    has_exec_check = any(c["type"] in ("cmd", "http", "node") for c in checks)
+    if not light and not has_exec_check:
+        if touches_code:
+            raise PlanError(f"{where}: пункт правит код, а проверки только смотрят, что файл есть. Добавь cmd "
+                            "(тест, сборка, запуск), http или node.")
+        if not files:
+            raise PlanError(f"{where}: проверяемому пункту без files нужна исполняемая проверка (cmd, http или node), "
+                            "а не только file_exists/file_contains — укажи files (не код) или добавь cmd/http/node.")
     deps = raw.get("depends_on") or []
     if isinstance(deps, (str, int)):
         deps = [deps]
@@ -457,8 +472,16 @@ def advice(plan: dict) -> list[str]:
     notes = []
     items = plan["items"]
     checked_mains = [i for i in items if i["tier"] == "main" and not i.get("light")]
+    heavy_crew = [i for i in items if i["tier"] in WORKER_TIERS and not i.get("light")]
     waves = compute_waves(items) if items else {}
-    if len(items) >= REVIEW_MIN and len(checked_mains) * 2 > len(items):
+    checked_main_ids = {i["id"] for i in checked_mains}
+    indep_mains = [i for i in checked_mains if not (set(i.get("depends_on") or []) & checked_main_ids)]
+    if len(indep_mains) >= REVIEW_MIN and not heavy_crew:
+        notes.append(f"ПРЕДУПРЕЖДЕНИЕ ПО ДЕЛЕГИРОВАНИЮ: все {len(checked_mains)} проверяемых пунктов "
+                     f"({len(indep_mains)} независимых) назначены на main без единого воркера — "
+                     "перенеси независимые пункты на code-low/code через "
+                     "plan_update(update=[{id, tier: 'code-low', files: [...]}]).")
+    elif len(items) >= REVIEW_MIN and len(checked_mains) * 2 > len(items):
         notes.append(f"{len(checked_mains)} из {len(items)} пунктов на main: независимые пункты дешевле отдать "
                      "code-mini/code-low/code (Haiku/Sonnet), себе оставь общие файлы и рискованное.")
     elif len(checked_mains) >= 2:
@@ -572,6 +595,23 @@ def init(root: str, title: str, goal: str, items, review="auto", track="auto", r
 DEPLOY = {"master": "в мастер", "test": "для теста"}
 DEPLOY_ASK = ("Не сказано, куда деплоим. Спроси пользователя сейчас одним вопросом: «Куда деплоим — в мастер или для "
               "теста?» — и повтори вызов с deploy=\"master\" или \"test\" и deploy_quote — его ответом дословно.")
+_DEPLOY_SIGNAL_RE = re.compile(
+    r"(?i)(?:мастер|master|main|тест|test|стенд|stage|staging|prod|прод|депло|deploy|релиз|release|"
+    r"выкат|ветк|branch|dev|препрод|preprod|слив|мерж|merge|локальн|local|боев|продакш)"
+)
+_REC_SUFFIX_RE = re.compile(r"(?i)\s*\(recommended\)\s*$")
+_FILLER_QUOTE_RE = re.compile(
+    r"(?i)^(?:"
+    r"давай(?:\s+(?:делай|сам|всё|все))?|"
+    r"поехали|продолжай|гоу?|go|lgtm|"
+    r"(?:исправь|сделай|почини|проверь|доделай|разберись)(?:\s+сам)?|"
+    r"да,?\s+весь\s+список"
+    r")[\s.!?,]*$"
+)
+
+
+def _strip_recommended(q: str) -> str:
+    return _REC_SUFFIX_RE.sub("", q).strip()
 
 
 def resolve_deploy(deploy, deploy_quote, current, needed: bool) -> dict | None:
@@ -579,9 +619,12 @@ def resolve_deploy(deploy, deploy_quote, current, needed: bool) -> dict | None:
     if deploy not in (None, ""):
         if deploy not in DEPLOY:
             raise PlanError("deploy: допустимо \"master\" (в мастер) или \"test\" (для теста).")
-        if not isinstance(deploy_quote, str) or len(deploy_quote.strip()) < 2:
-            raise PlanError("deploy_quote: приведи ответ пользователя дословно")
-        return {"target": deploy, "quote": deploy_quote.strip()[:300], "source": "user"}
+        q = deploy_quote.strip() if isinstance(deploy_quote, str) else ""
+        q_clean = _strip_recommended(q)
+        if len(q_clean) < 2 or _FILLER_QUOTE_RE.fullmatch(q_clean) or not _DEPLOY_SIGNAL_RE.search(q_clean):
+            raise PlanError("deploy_quote: приведи дословный ответ пользователя про деплой "
+                            "(мастер/тест/стенд/ветка/прод), а не общую фразу вроде «давай»/«ок»/«исправь сам».")
+        return {"target": deploy, "quote": q[:300], "source": "user"}
     if current or not needed:
         return None
     env = os.environ.get("HUB2_DEPLOY")
@@ -591,10 +634,13 @@ def resolve_deploy(deploy, deploy_quote, current, needed: bool) -> dict | None:
 
 
 def approval_quote(user_approval, what: str) -> str:
-    if not isinstance(user_approval, str) or len(user_approval.strip()) < 2:
+    q = user_approval.strip() if isinstance(user_approval, str) else ""
+    q_clean = _strip_recommended(q)
+    if len(q_clean) < 2 or not re.search(r"[A-Za-zА-Яа-яЁё0-9]", q_clean) or _FILLER_QUOTE_RE.fullmatch(q_clean):
         raise PlanError(f"{what} — только с согласия пользователя: нужен user_approval, дословная цитата его "
-                        "ответа. Согласия нет — объяви паузу plan_update(hold=\"что ждём\") и спроси.")
-    return user_approval.strip()[:300]
+                        "ответа на этот вопрос (не общая фраза вроде «давай» или «исправь сам»). "
+                        "Согласия нет — объяви паузу plan_update(hold=\"что ждём\") и спроси.")
+    return q[:300]
 
 
 def update(root: str, add=None, changes=None, hold=None, title=None, goal=None, remove=None,
@@ -705,9 +751,13 @@ def start_gate(plan: dict, item: dict) -> str | None:
     return None
 
 
-def set_status(root: str, item_id: str, status: str, note: str = "", job: str | None = None) -> None:
-    with mutate(root) as plan:
+def set_status(root: str, item_id: str, status: str, note: str = "", job: str | None = None,
+               expected_job: str | None = None) -> bool:
+    with locked(root):
+        plan = load(root)
         it = find(plan, item_id)
+        if expected_job is not None and it.get("job") != expected_job:
+            return False
         it["status"] = status
         if job is not None:
             it["job"] = job or None
@@ -717,6 +767,8 @@ def set_status(root: str, item_id: str, status: str, note: str = "", job: str | 
             it.pop("note", None)
         plan["hold"] = None if status == "in_progress" else plan.get("hold")
         event(plan, status, item_id, note)
+        save(root, plan)
+    return True
 
 
 def skip(root: str, item_ids, reason: str, user_approval: str, outcome: str = "skipped") -> dict:
@@ -938,18 +990,23 @@ def _run_checks(root: str, checks: list, cache: _SharedCheckCache | dict | None 
 
 
 def verify_items(root: str, item_ids: list, by: str = "main", recheck: bool = False,
-                 note: str | None = None) -> list[tuple[dict, dict]]:
+                 note: str | None = None, expected_job: str | None = None) -> list[tuple[dict, dict]]:
     """Запускает проверки пунктов (параллельно между пунктами) и фиксирует evidence.
 
     Единственный путь в done. recheck=True — повторный прогон закрытых пунктов (регрессия).
     Пункты light проверок не имеют: закрываются записью note — что сделал и чем убедился.
     Возвращает [(пункт, запись evidence)].
     """
+    stale_pre: list[tuple[dict, dict]] = []
     with locked(root):
         plan = load(root)
         targets, light = [], []
         for iid in dict.fromkeys(str(i) for i in item_ids):
             it = find(plan, iid)
+            if expected_job is not None and it.get("job") != expected_job:
+                stale_pre.append((dict(it), {"ts": now(), "passed": False, "by": by, "log": None,
+                                             "checks": [], "stale": True}))
+                continue
             if it.get("light") and recheck:
                 continue
             if it["status"] == "skipped" or (it["status"] == "done" and not recheck):
@@ -967,6 +1024,8 @@ def verify_items(root: str, item_ids: list, by: str = "main", recheck: bool = Fa
                    and _job_editing(root, i["job"])
                    for i in plan["items"])
         saved = dict(plan.get("check_ok") or {})
+    if stale_pre and not targets and not light:
+        return stale_pre
     cache = _SharedCheckCache() if recheck else None  # одинаковые проверки разных пунктов гоняем один раз
     started, stamp = time.time(), now()
     fp = tree_fingerprint(root) if recheck and saved else None
@@ -984,9 +1043,17 @@ def verify_items(root: str, item_ids: list, by: str = "main", recheck: bool = Fa
     with ThreadPoolExecutor(max_workers=workers) as pool:
         done = list(pool.map(one, targets))
     fp_end = tree_fingerprint(root) if targets and not busy else None  # выводы самих проверок (скриншоты) — уже в нём
-    out = []
+    out = list(stale_pre)
     with mutate(root) as plan:
-        remember_checks(plan, targets, done, fp_end, reuse, started, stamp)
+        live_done = []
+        for iid, ev in done:
+            it = find(plan, iid)
+            if expected_job is not None and it.get("job") != expected_job:
+                out.append((dict(it), {**ev, "stale": True}))
+                continue
+            live_done.append((iid, ev))
+        if live_done:
+            remember_checks(plan, targets, live_done, fp_end, reuse, started, stamp)
         for iid in light:
             it = find(plan, iid)
             ev = {"ts": now(), "passed": True, "by": by, "log": None, "checks": [], "note": note.strip()[:500]}
@@ -995,7 +1062,7 @@ def verify_items(root: str, item_ids: list, by: str = "main", recheck: bool = Fa
             it.pop("note", None)
             event(plan, "done_light", iid, ev["note"][:120])
             out.append((dict(it), ev))
-        for iid, ev in done:
+        for iid, ev in live_done:
             it = find(plan, iid)
             it["evidence"].append(ev)
             del it["evidence"][:-6]

@@ -28,7 +28,8 @@ READ_CAP = int(os.environ.get("CPLAN_READ_CAP", "500") or 0)
 NUDGE_AFTER = 4
 MAX_BLOCKS = 2
 CODE_EXT = {".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".cs", ".go", ".rs", ".java", ".kt", ".gd",
-            ".php", ".rb", ".c", ".cc", ".cpp", ".h", ".hpp", ".swift", ".vue", ".svelte", ".scala", ".dart"}
+            ".php", ".rb", ".c", ".cc", ".cpp", ".h", ".hpp", ".swift", ".vue", ".svelte", ".scala", ".dart",
+            ".sh", ".sql"}
 ACTIVE = ("QUEUED", "RUNNING", "VERIFYING", "VERIFY_WAIT")
 OPEN = ("todo", "in_progress", "failed")
 AGENT_GATE = (os.environ.get("CPLAN_AGENT_GATE", "1") or "0") != "0"
@@ -95,8 +96,11 @@ def active_jobs(root: str) -> list[str]:
             continue
         if job.get("status") in ACTIVE:
             try:
-                os.kill(int(job.get("supervisor_pid") or 0), 0)
-            except (OSError, ValueError):
+                pid = int(job.get("supervisor_pid") or job.get("pid") or 0)
+                if pid <= 0:
+                    continue
+                os.kill(pid, 0)
+            except (OSError, TypeError, ValueError):
                 continue
             out.append(name)
     return out
@@ -217,14 +221,63 @@ def project_root(path: str) -> str | None:
     return None
 
 
+_CPLAN_ROOT_FILES = {"plan.json", "PLAN.md", "meta.json", "light_files.json", ".gitignore", ".lock", "notes.md"}
+_CPLAN_SUBDIR_EXTS = {
+    "scouts": (".md",),
+    "evidence": (".log",),
+    "reports": (".html",),
+    "archive": (".json",),
+}
+_CPLAN_JOB_FILES = {"job.json", "stream.jsonl", "telemetry.json", "stderr.txt", "supervisor.log", "job.lock"}
+
+
+def _cplan_rel(path: str) -> str | None:
+    marker = os.sep + ".cplan" + os.sep
+    idx = path.rfind(marker)
+    return path[idx + len(marker):] if idx >= 0 else None
+
+
+def _is_cplan_artifact(rel: str) -> bool:
+    parts = [p for p in rel.split(os.sep) if p]
+    if len(parts) == 1:
+        return parts[0] in _CPLAN_ROOT_FILES
+    if len(parts) == 2 and parts[0] in _CPLAN_SUBDIR_EXTS:
+        return parts[1].endswith(_CPLAN_SUBDIR_EXTS[parts[0]])
+    if len(parts) == 3 and parts[0] == "jobs":
+        return parts[2] in _CPLAN_JOB_FILES
+    return False
+
+
+def _git_head_path(root: str) -> str | None:
+    """Путь к HEAD: обычный репозиторий (.git/HEAD) или git worktree (.git — файл с «gitdir: …»)."""
+    dot_git = os.path.join(root, ".git")
+    if os.path.isdir(dot_git):
+        return os.path.join(dot_git, "HEAD")
+    if os.path.isfile(dot_git):
+        try:
+            with open(dot_git, encoding="utf-8") as fh:
+                first = fh.readline().strip()
+        except OSError:
+            return None
+        if first.startswith("gitdir:"):
+            gitdir = first[len("gitdir:"):].strip()
+            if not os.path.isabs(gitdir):
+                gitdir = os.path.normpath(os.path.join(root, gitdir))
+            return os.path.join(gitdir, "HEAD")
+    return None
+
+
 def wrong_branch(root: str, path: str) -> str | None:
     """План привязан к ветке: в другой ветке того же рабочего дерева править нельзя (отдельный worktree — можно)."""
     plan = read_plan(root) or {}
     want = plan.get("branch")
     if not want or git_root(path) != root:
         return None
+    head_path = _git_head_path(root)
+    if not head_path:
+        return None
     try:
-        with open(os.path.join(root, ".git", "HEAD"), encoding="utf-8") as fh:
+        with open(head_path, encoding="utf-8") as fh:
             head = fh.read().strip()
     except OSError:
         return None
@@ -271,8 +324,17 @@ def plan_gate(data: dict) -> dict:
         return {}
     path = os.path.realpath(os.path.join(str(data.get("cwd") or ""), os.path.expanduser(path)))
     own = os.path.join(os.path.realpath(os.path.expanduser("~")), ".claude") + os.sep  # память, настройки, скиллы
-    if path.startswith((own, SELF + os.sep)) or "/.cplan/" in path:
+    if path.startswith((own, SELF + os.sep)):
         return {}
+    cplan_rel = _cplan_rel(path)
+    if cplan_rel is not None:
+        if _is_cplan_artifact(cplan_rel):
+            return {}
+        return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                       "permissionDecisionReason": (
+                                           f"{os.path.basename(path)}: каталог .cplan/ предназначен только для файлов "
+                                           "состояния и артефактов планера (plan.json, notes.md, scouts/*.md, "
+                                           "evidence/*.log, reports/*.html) — не складывай туда дампы и сторонние файлы.")}}
     if "/.claude/" in path and "/.claude/worktrees/" not in path:
         return {}
     root = project_root(path)
@@ -339,14 +401,29 @@ def track(data: dict) -> dict:
         st["ts"] = time.time()
         save_state(sid, st)
         return {}
-    path = inp.get("file_path")
-    if tool not in ("Edit", "Write", "MultiEdit") or not isinstance(path, str) or st.get("nudged"):
+    path = inp.get("file_path") or inp.get("notebook_path")
+    if tool not in ("Edit", "Write", "MultiEdit", "NotebookEdit") or not isinstance(path, str) or not path:
         return {}
-    root = git_root(os.path.realpath(path))
-    if not root or "/.claude/" in path:
+    real_path = os.path.realpath(os.path.join(str(data.get("cwd") or ""), os.path.expanduser(path)))
+    if "/.claude/" in real_path and "/.claude/worktrees/" not in real_path:
         return {}
-    plan = read_plan(root)
-    if plan and plan.get("status") != "finished":
+    covered = open_plan(real_path)
+    if covered:
+        plan = read_plan(covered)
+        if plan and plan.get("status") != "finished":
+            roots = st.setdefault("roots", [])
+            if covered not in roots:
+                roots.append(covered)
+            st.setdefault("plans", {})[covered] = plan.get("created_at")
+            remember_owner(covered, plan, data)
+            st["turn"] = True
+            st["ts"] = time.time()
+            save_state(sid, st)
+            return {}
+    if st.get("nudged"):
+        return {}
+    root = git_root(real_path)
+    if not root:
         return {}
     edited = st.setdefault("edited", [])
     if path not in edited:
@@ -438,7 +515,9 @@ def hold_plan(data: dict) -> dict:
                              "пользователя — объяви паузу plan_update(hold=\"причина\") и спроси: с его согласия "
                              "пункты закрывает plan_skip, план — plan_finish(force=true).")
         elif plan.get("status") == "review_pending":
-            rejected = sum(1 for r in ((plan.get("review") or {}).get("rounds") or []) if r.get("verdict") == "rejected")
+            rounds = (plan.get("review") or {}).get("rounds") or []
+            last_app = max((i for i, r in enumerate(rounds) if r.get("verdict") == "approved"), default=-1)
+            rejected = sum(1 for r in rounds[last_app + 1:] if r.get("verdict") == "rejected")
             if rejected < 3:
                 reasons.append(f"{root}: все пункты закрыты, не пройдена приёмка — plan_review().")
         elif plan.get("status") == "docs_pending":

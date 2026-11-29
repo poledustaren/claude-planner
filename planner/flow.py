@@ -3,6 +3,8 @@
 """
 from __future__ import annotations
 
+import datetime as dt
+import json
 import os
 import re
 import shutil
@@ -24,6 +26,16 @@ _BG_PENDING: dict[str, list[bool]] = {}  # root -> [need_plane, need_hub]
 _BG_THREADS: dict[str, threading.Thread] = {}
 
 
+def _log_bg_error(label: str, root: str, exc: Exception) -> None:
+    try:
+        path = os.path.expanduser("~/.cache/claude-planner/server.log")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(f"{core.now()} bg[{label}] {root}: {type(exc).__name__}: {exc}\n")
+    except OSError:
+        pass
+
+
 def _bg_worker(root: str) -> None:
     while True:
         with _BG_LOCK:
@@ -35,15 +47,15 @@ def _bg_worker(root: str) -> None:
         if do_plane:
             try:
                 plane.sync(root)
-            except Exception:  # noqa: BLE001 — фоновый синк не должен ронять процесс
-                pass
+            except Exception as exc:  # noqa: BLE001 — фоновый синк не должен ронять процесс
+                _log_bg_error("plane", root, exc)
         if do_hub:
             try:
                 plan = core.load(root, required=False)
                 if plan and hub.target(plan):
                     hub.notify(plan, snapshot(root))
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                _log_bg_error("hub", root, exc)
 
 
 def _enqueue_bg(root: str, do_plane: bool = False, do_hub: bool = False) -> None:
@@ -163,12 +175,45 @@ def init(project_dir: str, title: str, goal: str, items, review="auto", track="a
 
 def _prune(root: str) -> None:
     """Новый план начинается с чистого листа: логи проверок и задания прошлого плана удаляются,
-    свежая разведка (она идёт до plan_init) остаётся и попадает в стоимость плана."""
+    свежая разведка (она идёт до plan_init) остаётся и попадает в стоимость плана.
+    Перед удалением jobs/ сохраняем компактную сводку телеметрии в archive/jobs-summary-<ts>.json."""
     shutil.rmtree(core.pdir(root, "evidence"), ignore_errors=True)
-    for job in workers.list_jobs(root):
-        if job["kind"] != "scout" or time.time() - job.get("started", 0) > 6 * 3600:
-            workers.cleanup_session(job)
-            shutil.rmtree(os.path.join(workers.jobs_dir(root), job["id"]), ignore_errors=True)
+    to_delete = [job for job in workers.list_jobs(root)
+                 if job["kind"] != "scout" or time.time() - job.get("started", 0) > 6 * 3600]
+    if to_delete:
+        summary = []
+        for job in to_delete:
+            try:
+                v = workers.view(job)
+            except Exception:  # noqa: BLE001
+                v = {}
+            summary.append({
+                "id": job["id"], "kind": job.get("kind"), "item_id": job.get("item_id"),
+                "tier": job.get("tier"), "model": job.get("model"),
+                "actual_model": v.get("actual_model") or job.get("actual_model") or "",
+                "model_mismatch": v.get("model_mismatch") or "",
+                "status": job.get("status"), "reason": job.get("reason", ""),
+                "started": job.get("started"), "ended": job.get("ended"),
+                "sec": v.get("sec", 0), "steps": v.get("steps", 0),
+                "turns": v.get("turns", 0), "denials": v.get("denials", 0),
+                "in_tokens": v.get("in_tokens", 0), "out_tokens": v.get("out_tokens", 0),
+                "cache_read_tokens": v.get("cache_read_tokens", 0),
+                "cache_create_tokens": v.get("cache_create_tokens", 0),
+                "ctx": v.get("ctx", 0), "cost": v.get("cost", 0.0),
+                "cost_estimated": bool(v.get("cost_estimated")),
+                "fix_round": job.get("fix_round", 0),
+                "touched": v.get("touched", []), "out_of_scope": job.get("out_of_scope") or [],
+            })
+        stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        try:
+            core.atomic_write(core.pdir(root, "archive", f"jobs-summary-{stamp}.json"),
+                              json.dumps({"archived_at": core.now(), "jobs": summary},
+                                         ensure_ascii=False, indent=1))
+        except OSError:
+            pass
+    for job in to_delete:
+        workers.cleanup_session(job)
+        shutil.rmtree(os.path.join(workers.jobs_dir(root), job["id"]), ignore_errors=True)
 
 
 def update(project_dir: str, add=None, changes=None, hold=None, title=None, goal=None, remove=None,
@@ -245,6 +290,10 @@ def _escalate(root: str, finished: list[dict]) -> tuple[list[str], set[str]]:
     lines, escalated = [], set()
     for job in finished:
         if job["kind"] != "item" or job["status"] != "FAILED" or "BLOCKED" in str(job.get("reason", "")):
+            continue
+        cur_plan = core.load(root)
+        cur_item = core.find(cur_plan, job["item_id"])
+        if cur_item.get("job") != job["id"]:
             continue
         was = job["tier"]
         up = core.escalate(root, str(job["item_id"]))
@@ -331,7 +380,7 @@ def run(project_dir: str, item_ids=None, wait: bool | None = None, timeout: int 
     live = [workers.view(j) for j in workers.active_jobs(root)]
     if live:
         out.append("Работают:\n" + workers.table(live))
-    if any_finished:
+    if any_finished or started:
         sync = _sync_plane(root)
         if sync:
             out.append(sync)
