@@ -242,6 +242,6 @@ test('above-prompt prioritizes in_progress and todo items within available room'
   expect((await ui.find({ type: 'Text', text: /Упавший/ }))?.text).toBe('  ✘ п.3 Упавший')
   expect((await ui.find({ type: 'Text', text: /Текущий/ }))?.text).toBe('  ▶ п.4 Текущий')
   expect((await ui.find({ type: 'Text', text: /В очереди/ }))?.text).toBe('  · п.2 В очереди')
-  expect(await ui.find({ type: 'Text', text: /Готовый/ })).toBeNull()
+  expect(await ui.find({ type: 'Text', text: /Готовый/ })).toBeUndefined()
   await ui.unmount()
 })

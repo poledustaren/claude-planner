@@ -74,7 +74,7 @@ export const register: Register = on => {
           for (const plan of newPlans) {
             openedPlans.add(`${plan.root}\0${plan.title}`)
           }
-          if (!(await read($, isHidden)) && typeof $.ui?.open === 'function') {
+          if (!(await read($, isHidden))) {
             try {
               await $.ui.open({ id: PANE, title: 'План' })
             } catch {
