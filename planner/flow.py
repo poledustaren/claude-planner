@@ -118,7 +118,9 @@ def next_hint(root: str, plan: dict) -> str:
     active = workers.active_jobs(root)
     ready = [i["id"] for i in core.ready_items(plan)]
     mains = [i["id"] for i in plan["items"] if i["status"] == "in_progress" and i["tier"] == "main"]
-    failed = [i["id"] for i in plan["items"] if i["status"] == "failed"]
+    agents = [i["id"] for i in plan["items"] if i["status"] == "in_progress" and i["tier"] == "agent"]
+    failed_agents = [i["id"] for i in plan["items"] if i["status"] == "failed" and i["tier"] == "agent"]
+    failed = [i["id"] for i in plan["items"] if i["status"] == "failed" and i["tier"] != "agent"]
     easy = [i["id"] for i in plan["items"] if i.get("light") and i["status"] in ("todo", "in_progress")]
     ready = [i for i in ready if i not in easy]
     mains = [i for i in mains if i not in easy]
@@ -135,6 +137,12 @@ def next_hint(root: str, plan: dict) -> str:
         parts.append(f"пункты main {', '.join(mains)} делаешь сам, затем plan_verify()")
     elif active:
         parts.append(f"работают воркеры ({len(active)}): plan_run() дождётся ближайшего")
+    if agents:
+        parts.append(f"пункты {', '.join(agents)} у субагентов: пришёл отчёт — plan_verify(item_ids=[…], note=\"что "
+                     "сделал субагент\"); других дел нет — закончи ход, уведомление субагента разбудит тебя")
+    if failed_agents:
+        parts.append(f"у субагентов не прошли {', '.join(failed_agents)}: plan_show(item_id) → отправь лог тому же "
+                     "субагенту (SendMessage) или plan_run(item_ids) — новое задание")
     if failed:
         parts.append(f"упали {', '.join(failed)}: plan_show(item_id) → plan_run(item_ids) вернёт воркеру лог "
                      "провала, plan_worker(steer) — с подсказкой, plan_update — если неверен сам пункт; пункт "
@@ -157,14 +165,19 @@ def _tail(root: str, extra: str = "", sync_hub: bool = False) -> str:
 # ───────────────────────── план ─────────────────────────
 
 def init(project_dir: str, title: str, goal: str, items, review="auto", track="auto", passport: dict | None = None,
-         docs="auto", deploy=None, deploy_quote=None) -> str:
+         docs="auto", deploy=None, deploy_quote=None, actions=None, grant_id=None) -> str:
     root = core.project_root(project_dir)
     if any(j["kind"] != "scout" for j in workers.active_jobs(root)):
         raise core.PlanError("В проекте ещё работают воркеры прошлого плана: plan_jobs(wait=true, mode=\"all\").")
     plan = core.init(root, title, goal, items, review=review, track=track, docs=docs, deploy=deploy,
-                     deploy_quote=deploy_quote)
+                     deploy_quote=deploy_quote, actions=actions, grant_id=grant_id)
     _prune(root)
     notes = core.advice(plan)
+    consent = plan.get("deploy") or {}
+    if consent.get("actions") and not consent.get("grant_id"):
+        notes.append("Согласие записано. Действия на узлах из него оформи сейчас, до работы, одним разрешением "
+                     "devopsmcp: grant_propose → grant_approve, номер — plan_update(grant_id=N); дальше "
+                     "exec_on(grant_id=N) без вопросов. Остальное из списка делай по ходу без переспроса.")
     sync = plane.sync(root, passport)
     waves = core.compute_waves(plan["items"])
     head = (f"План создан в {root}/{core.DIR}: {len(plan['items'])} пунктов, волн {max(waves.values())}, "
@@ -217,11 +230,16 @@ def _prune(root: str) -> None:
 
 
 def update(project_dir: str, add=None, changes=None, hold=None, title=None, goal=None, remove=None,
-           user_approval=None, branch=None, deploy=None, deploy_quote=None) -> str:
+           user_approval=None, branch=None, deploy=None, deploy_quote=None, actions=None, grant_id=None) -> str:
     root = core.project_root(project_dir)
     plan = core.update(root, add=add, changes=changes, hold=hold, title=title, goal=goal, remove=remove,
-                       user_approval=user_approval, branch=branch, deploy=deploy, deploy_quote=deploy_quote)
+                       user_approval=user_approval, branch=branch, deploy=deploy, deploy_quote=deploy_quote,
+                       actions=actions, grant_id=grant_id)
     notes = [f"Замечание: {n}" for n in core.advice(plan)] if add or changes or remove else []
+    if plan.get("hold") and hold:
+        notes.append("Пауза: " + core.consent_reminder(plan))
+    if actions or deploy:
+        notes += core.deploy_lines(plan)
     return _tail(root, "\n".join(x for x in ("План обновлён.", *notes, _sync_plane(root)) if x).strip())
 
 
@@ -252,11 +270,42 @@ def skip(project_dir: str, item_id, reason: str, user_approval: str, item_ids=No
 
 # ───────────────────────── исполнение ─────────────────────────
 
+def agent_brief(plan: dict, item: dict) -> str:
+    """Задание встроенному субагенту на пункт tier agent: всё, что ему нужно, без разговора оркестратора."""
+    lines = [f"Ты исполняешь пункт {item['id']} плана «{plan['title']}» в проекте {plan['root']}. "
+             f"Цель плана: {plan['goal']}",
+             f"Пункт: {item['title']}", f"Критерий приёмки: {item['acceptance']}"]
+    if item["files"]:
+        lines.append("Файлы (правь только их; new: — создать): " + ", ".join(item["files"]))
+    if item["verify"]:
+        lines.append("Проверки, которыми основная сессия примет пункт (cwd = корень проекта):\n" + "\n".join(
+            f"- {c['type']}: {core.check_label(c)}" + (f" → в выводе {c['contains']!r}" if c.get("contains") else "")
+            for c in item["verify"]))
+    if plan.get("branch"):
+        lines.append(f"Ветка: {plan['branch']} — не переключай и не создавай другие.")
+    lines += core.deploy_lines(plan)
+    if item.get("context"):
+        lines.append("Контекст: " + item["context"])
+    lines.append("Прогони проверки сам перед отчётом. Действия с побочным эффектом вне согласованного выше не делай. "
+                 "План не меняй и пункт не закрывай — это сделает основная сессия. Отчёт — до 15 строк: изменённые "
+                 "места (file:line), какие проверки прогнал и с каким результатом, что не вышло.")
+    return "\n".join(lines)
+
+
+def _agent_call(plan: dict, item: dict) -> str:
+    desc = re.sub(r"\s+", " ", item["title"])[:40]
+    return (f"### Пункт {item['id']}: Agent(subagent_type=\"{item.get('agent') or core.DEFAULT_AGENT}\", "
+            f"description=\"{desc}\", run_in_background=true, prompt=<текст ниже>)\n{agent_brief(plan, item)}")
+
+
 def _start_item(root: str, plan: dict, item: dict, fresh: bool, carry: str = "") -> str:
-    """Стартует пункт: main — помечает в работе, воркер — запускает. Возвращает строку отчёта."""
+    """Стартует пункт: main — помечает в работе, agent — помечает и готовит задание, воркер — запускает."""
     if item["tier"] == "main":
         core.set_status(root, item["id"], "in_progress", job="")
         return f"{item['id']}: main — делаешь сам"
+    if item["tier"] == "agent":
+        core.set_status(root, item["id"], "in_progress", job="")
+        return f"{item['id']}: agent ({item.get('agent') or core.DEFAULT_AGENT}) — запусти субагента, задание ниже"
     prev = [j for j in workers.list_jobs(root) if str(j.get("item_id")) == item["id"]]
     last_ev = item["evidence"][-1] if item["evidence"] else None
     resume = (not fresh and prev and prev[-1]["status"] == "FAILED" and last_ev and not last_ev["passed"]
@@ -320,7 +369,7 @@ def run(project_dir: str, item_ids=None, wait: bool | None = None, timeout: int 
         raise core.PlanError("План закрыт. Новая работа — plan_init или plan_update(add=[...]).")
     explicit = [str(i) for i in item_ids] if item_ids else None
     deadline = time.time() + max(1, timeout)
-    started, refused, reports, escalations = [], [], [], []
+    started, refused, reports, escalations, agent_calls = [], [], [], [], []
     any_finished = False
     first_round = True
 
@@ -330,7 +379,9 @@ def run(project_dir: str, item_ids=None, wait: bool | None = None, timeout: int 
             targets = [core.find(plan, i) for i in explicit] if explicit else core.ready_items(plan)
             first_round = False
         else:
-            targets = [] if explicit else [i for i in core.ready_items(plan) if i["tier"] != "main" and not i.get("light")]
+            # пункты main и agent ждут оркестратора: их стартует только первый проход
+            targets = [] if explicit else [i for i in core.ready_items(plan)
+                                           if i["tier"] in core.WORKER_TIERS and not i.get("light")]
         for item in targets:
             plan = core.load(root)
             item = core.find(plan, item["id"])
@@ -340,12 +391,15 @@ def run(project_dir: str, item_ids=None, wait: bool | None = None, timeout: int 
                 continue
             try:
                 started.append(_start_item(root, plan, item, fresh))
+                if item["tier"] == "agent":
+                    agent_calls.append(_agent_call(plan, item))
             except core.PlanError as exc:
                 refused.append(f"{item['id']}: {exc}")
         active = workers.active_jobs(root)
         plan = core.load(root)
         has_main = any(i["status"] == "in_progress" and i["tier"] == "main" for i in plan["items"])
-        should_wait = (not has_main) if wait is None else bool(wait)
+        # выданы задания субагентам — вернуть их оркестратору сразу, ждать воркеров он будет после запуска
+        should_wait = (not has_main and not agent_calls) if wait is None else bool(wait) and not agent_calls
         if not should_wait or not active:
             break
         remaining = deadline - time.time()
@@ -367,14 +421,20 @@ def run(project_dir: str, item_ids=None, wait: bool | None = None, timeout: int 
             break
         plan = core.load(root)
         ready = core.ready_items(plan)
-        if any(i["tier"] == "main" or i.get("light") for i in ready):
+        if any(i["tier"] in ("main", "agent") or i.get("light") for i in ready):
             break
-        if not workers.active_jobs(root) and (explicit or not any(i["tier"] != "main" and not i.get("light") for i in ready)):
+        if not workers.active_jobs(root) and (explicit or not any(i["tier"] in core.WORKER_TIERS and not i.get("light")
+                                                                 for i in ready)):
             break
 
     out = []
     if started:
         out.append("Запущено: " + "; ".join(started))
+    if agent_calls:
+        out.append(f"Задания субагентам ({len(agent_calls)}): запусти их сейчас ОДНИМ сообщением — все вызовы Agent "
+                   "в одном ответе, run_in_background=true, prompt — текст задания дословно. Пока они работают, делай "
+                   "свои пункты и plan_run(); отчёт субагента пришёл — plan_verify(item_ids=[…], note=…).\n\n"
+                   + "\n\n".join(agent_calls))
     if refused:
         out.append("Не запущено: " + "; ".join(refused))
     out += reports
@@ -422,7 +482,9 @@ def verify(project_dir: str, item_ids=None, note: str | None = None) -> str:
         if clash:
             raise core.PlanError(f"Пункты {', '.join(clash)} ещё у воркеров — их проверит надзиратель. Жди plan_run().")
     else:
-        ids = [i["id"] for i in plan["items"] if i["id"] not in busy and
+        # пункт agent в работе — его ещё делает субагент: проверяется только явным item_ids после его отчёта
+        ids = [i["id"] for i in plan["items"] if i["id"] not in busy
+               and not (i["tier"] == "agent" and i["status"] == "in_progress") and
                (i["status"] in ("in_progress", "failed") or (note and i.get("light") and i["status"] == "todo"))]
     if not ids:
         raise core.PlanError("Нечего проверять: нет пунктов в работе без воркера.")
@@ -479,13 +541,17 @@ def worker_ctl(project_dir: str, action: str, ref, hint: str | None = None, full
     return _tail(root, f"Пункт {item['id']}: {'корректировка в той же сессии' if resume else 'перезапуск с нуля'} → {new['id']}.")
 
 
+MAX_SCOUTS = 4  # разведчики — не больше 4 и не больше max_parallel из конфига
+
+
 def scout(project_dir: str, questions, wait: bool = True, timeout: int = 300, progress=None) -> str:
     root = core.project_root(project_dir)
     if isinstance(questions, str):
         questions = [questions]
-    if not isinstance(questions, list) or not 1 <= len(questions) <= workers.MAX_PARALLEL \
+    limit = min(MAX_SCOUTS, workers.max_parallel())
+    if not isinstance(questions, list) or not 1 <= len(questions) <= limit \
             or not all(isinstance(q, str) and len(q.strip()) >= 10 for q in questions):
-        raise core.PlanError(f"questions: от 1 до {workers.MAX_PARALLEL} конкретных вопросов (каждый ≥ 10 символов), "
+        raise core.PlanError(f"questions: от 1 до {limit} конкретных вопросов (каждый ≥ 10 символов), "
                              "по одному на подсистему.")
     core._ensure_dir(root)
     started = [workers.spawn(root, "scout", "scout", f"scout{n}", q.strip(), workers.SYS_SCOUT)
@@ -952,7 +1018,9 @@ def snapshot(project_dir: str) -> dict | None:
             "goal": plan.get("goal") or "", "updatedAt": plan.get("updated_at") or "",
             "done": done, "total": len(plan["items"]), "hold": plan.get("hold") or "",
             "issue": (plan.get("plane") or {}).get("issue_key") or "",
-            "deploy": (plan.get("deploy") or {}).get("target") or "",
+            # хаб знает только master/test: «никуда» на доске — без пометки деплоя
+            "deploy": (plan.get("deploy") or {}).get("target") if (plan.get("deploy") or {}).get("target") in (
+                "master", "test") else "",
             "isActive": plan["status"] != "finished" or any(j["status"] in workers.ACTIVE for j in jobs),
             "items": [{"id": i["id"], "title": i["title"], "tier": i["tier"], "status": i["status"],
                        "wave": waves.get(i["id"], 0), "acceptance": i.get("acceptance") or "",
@@ -1015,8 +1083,25 @@ def finish(project_dir: str, summary: str, user_approval: str | None = None, for
              f"Отчёт: {core.pdir(root, plan['report'])} — дай пользователю ссылку на этот файл" if plan.get("report")
              else failed,
              plane.sync(root)]
-    target = (plan.get("deploy") or {}).get("target")
-    if target:
-        lines.append("Деплой: в мастер — предложи пользователю слить и выкатить." if target == "master" else
-                     "Деплой: для теста — в мастер не сливать, выкатывать на тестовый стенд.")
+    lines += deploy_after_finish(plan)
     return "\n".join(x for x in lines if x)
+
+
+def deploy_after_finish(plan: dict) -> list[str]:
+    """Что делать с результатом после закрытия: согласованное — выполнить, а не спрашивать заново."""
+    d = plan.get("deploy") or {}
+    target, acts = d.get("target"), d.get("actions") or []
+    out = []
+    if acts:
+        out.append(f"Согласовано на задачу ({core.DEPLOY.get(target, target)}): {'; '.join(acts)} — выполни сейчас, "
+                   "не переспрашивая, и отчитайся по факту.")
+    elif target == "master":
+        out.append("Деплой: в мастер, но действия выката в согласии не перечислены — спроси один раз весь остаток "
+                   "(слить, выкатить) одним вопросом; впредь перечисляй их в plan_init(actions=[…]).")
+    if target == "test":
+        out.append("Деплой: для теста — в мастер не сливать, выкатывать только на тестовый стенд.")
+    elif target == "none":
+        out.append("Деплой: никуда — результат локальный, дай пользователю путь или ссылку.")
+    if d.get("grant_id"):
+        out.append(f"После согласованных действий закрой разрешение devopsmcp: grant_close({d['grant_id']}).")
+    return out

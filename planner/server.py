@@ -80,8 +80,10 @@ DIRP = {"type": "string", "description": "Абсолютный путь к па�
 IDS = {"type": "array", "items": {"type": "string"}}
 DEPLOY_PROPS = {
     "deploy": {"type": "string", "enum": list(core.DEPLOY),
-               "description": "Куда деплоим результат: master — в мастер, test — для теста. Спроси пользователя до plan_init"},
-    "deploy_quote": {"type": "string", "description": "Ответ пользователя про деплой дословно"},
+               "description": "master | test — спроси до plan_init одним вопросом с actions; none — результат локальный"},
+    "deploy_quote": {"type": "string", "description": "Ответ пользователя дословно"},
+    "actions": {"type": "array", "items": {"type": "string"},
+                "description": "Согласованные действия: без переспроса"},
 }
 ITEM = {
     "type": "object", "required": ["title"],
@@ -93,8 +95,9 @@ ITEM = {
                    "{type:file_contains,path,pattern} | "
                    "{type:file_exists,paths} | {type:http,url,expect_status?,contains?}", "items": {}},
         "tier": {"type": "string", "enum": list(core.TIERS),
-                 "description": "main — сам; code-mini — Haiku (механика); code-low — Sonnet/low (по умолчанию, "
-                                "при провале сам уходит на code); code — Sonnet/medium; code-high — Sonnet/high"},
+                 "description": "main — сам; code-mini Haiku; code-low Sonnet/low (по умолчанию); code Sonnet/medium; "
+                                "code-high Sonnet/high; code-max Opus; agent — субагент"},
+        "agent": {"type": "string", "description": "subagent_type для tier agent"},
         "files": {"type": "array", "items": {"type": "string"},
                   "description": "Пути от корня проекта, которые правит пункт; создаваемые — new:путь"},
         "depends_on": IDS,
@@ -113,8 +116,8 @@ def tool(name: str, desc: str, props: dict, required: list[str]) -> dict:
 
 
 TOOLS = [
-    tool("plan_scout", "Разведка до планирования: 1–4 параллельных разведчика на Haiku (только чтение) отвечают "
-         "на вопросы по коду и возвращают file:line, устройство, что менять и чем проверять. План не нужен.",
+    tool("plan_scout", "Разведка до плана: 1–4 разведчика на Haiku (только чтение) отвечают на вопросы по коду: "
+         "file:line, устройство, что менять и чем проверять.",
          {"project_dir": DIRP, "questions": {"type": "array", "items": {"type": "string"},
                                              "description": "По одному конкретному вопросу на подсистему"},
           "wait": {"type": "boolean", "default": True}, "timeout": {"type": "integer", "default": 300}},
@@ -131,13 +134,12 @@ TOOLS = [
           "features": {"type": "string", "description": "Паспорт: назначение"},
           "deploy_rules": {"type": "string", "description": "Паспорт: деплой и проверка"},
           "links": {"type": "string", "description": "Паспорт: репозиторий, стенды"},
-          "plane_project": {"type": "string", "description": "Проект Plane (имя или идентификатор), если правило "
-                            "по папке выбрало бы не тот; обычно не нужен"},
+          "plane_project": {"type": "string", "description": "Проект Plane, если правило по папке ошибается"},
           **DEPLOY_PROPS},
          ["project_dir", "title", "goal", "items"]),
-    tool("plan_update", "Изменить план: add — новые пункты (в т.ч. доработка после приёмки); update — правка "
-         "полей пункта по id (reopen:true переоткрывает закрытый); title, goal — название и цель; remove — "
-         "удалить пункты (с user_approval); hold — причина паузы (ждём пользователя), пустая строка снимает.",
+    tool("plan_update", "Изменить план: add — новые пункты; update — поля пункта по id (reopen:true — переоткрыть "
+         "закрытый); title, goal; remove — удалить (с user_approval); hold — пауза, ждём пользователя (\"\" снимает); "
+         "actions + deploy_quote — дописать согласие; grant_id — разрешение devopsmcp.",
          {"project_dir": DIRP,
           "add": {"type": "array", "items": {"type": "object"}, "description": "Пункты, как items в plan_init"},
           "update": {"type": "array", "items": {"type": "object"},
@@ -146,11 +148,11 @@ TOOLS = [
           "branch": {"type": "string", "description": "Перенести план в текущую ветку git"},
           "title": {"type": "string"}, "goal": {"type": "string"},
           "remove": IDS, "user_approval": {"type": "string", "description": "Цитата согласия пользователя (для remove)"},
-          **DEPLOY_PROPS},
+          "grant_id": {"type": "integer"}, **DEPLOY_PROPS},
          ["project_dir"]),
-    tool("plan_run", "Двигать план: стартует все готовые пункты (воркеры Sonnet параллельно, до 4; main — помечает "
-         "тебе) и при wait ждёт первого завершившегося воркера. Надзиратель сам прогоняет проверки пункта и при "
-         "провале один раз возвращает лог воркеру. Вызывай в цикле, пока план active.",
+    tool("plan_run", "Двигать план: стартует готовые пункты (воркеры — параллельно; main — тебе; agent — задания "
+         "субагентам, запусти одним сообщением), при wait ждёт первого завершившегося воркера. Надзиратель проверяет "
+         "пункт и при провале раз возвращает лог воркеру. Вызывай в цикле, пока план active.",
          {"project_dir": DIRP, "item_ids": {**IDS, "description": "Явный список; по умолчанию — все готовые"},
           "wait": {"type": "boolean", "description": "По умолчанию ждёт, если у тебя нет своих main в работе"},
           "timeout": {"type": "integer", "default": 600},
@@ -162,8 +164,8 @@ TOOLS = [
           "mode": {"type": "string", "enum": ["any", "all"], "default": "any"},
           "timeout": {"type": "integer", "default": 600}}, ["project_dir"]),
     tool("plan_worker", "Управление воркером по id задания или id пункта: inspect — телеметрия и последние шаги; "
-         "logs — отчёт и траектория; kill; retry — заново (hint допишется в контекст пункта); steer — остановить "
-         "и продолжить ту же сессию с корректировкой hint.",
+         "logs — отчёт и траектория; kill; retry — заново (hint — в контекст пункта); steer — продолжить ту же "
+         "сессию с поправкой hint.",
          {"project_dir": DIRP, "action": {"type": "string", "enum": ["inspect", "logs", "kill", "retry", "steer"]},
           "id": {"type": "string"}, "hint": {"type": "string"}, "full": {"type": "boolean"}},
          ["project_dir", "action", "id"]),
@@ -176,8 +178,8 @@ TOOLS = [
          {"project_dir": DIRP, "item_id": {"type": "string"}, "item_ids": IDS, "reason": {"type": "string"},
           "outcome": {"type": "string", "enum": ["skipped", "done"], "default": "skipped"},
           "user_approval": {"type": "string"}}, ["project_dir", "reason", "user_approval"]),
-    tool("plan_show", "План деревом со статусами и подсказкой следующего шага; с item_id — детали пункта и история "
-         "проверок. После компактации контекста состояние бери отсюда.",
+    tool("plan_show", "План со статусами и следующим шагом; с item_id — детали пункта и история проверок. "
+         "После компактации состояние бери отсюда.",
          {"project_dir": DIRP, "item_id": {"type": "string"}}, ["project_dir"]),
     tool("plan_review", "Приёмка закрытого плана независимым приёмщиком (только чтение): заново гоняет проверки, "
          "затем проверяет дифф по существу. Отклоняет только блокерами с file:line. Не больше 3 раундов.",
@@ -190,7 +192,7 @@ TOOLS = [
          {"project_dir": DIRP, "include_text": {"type": "boolean", "description": "Вернуть и текст страниц"}},
          ["project_dir"]),
     tool("wiki_publish", "Опубликовать документацию в Outline после закрытия пунктов. Без markdown страницу пишет "
-         "воркер Haiku по плану, диффу и notes — так дешевле; тебе вернётся ссылка и оглавление.",
+         "воркер Haiku по плану, диффу и notes; вернётся ссылка и оглавление.",
          {"project_dir": DIRP, "title": {"type": "string"},
           "notes": {"type": "string", "description": "3–6 строк: решения и грабли из разговора, которых нет в плане"},
           "markdown": {"type": "string", "description": "Готовый текст, если пишешь сам"},
@@ -231,11 +233,12 @@ def dispatch(name: str, a: dict, progress) -> str:
     if name == "plan_init":
         return flow.init(d, a.get("title"), a.get("goal"), a.get("items"), a.get("review", "auto"), "auto",
                          {k: a.get(k) for k in ("stack", "features", "deploy_rules", "links", "plane_project")},
-                         a.get("docs", "auto"), a.get("deploy"), a.get("deploy_quote"))
+                         a.get("docs", "auto"), a.get("deploy"), a.get("deploy_quote"), a.get("actions"),
+                         a.get("grant_id"))
     if name == "plan_update":
         return flow.update(d, a.get("add"), a.get("update"), a.get("hold"), a.get("title"), a.get("goal"),
                            a.get("remove"), a.get("user_approval"), a.get("branch"), a.get("deploy"),
-                           a.get("deploy_quote"))
+                           a.get("deploy_quote"), a.get("actions"), a.get("grant_id"))
     if name == "plan_run":
         return flow.run(d, a.get("item_ids"), a.get("wait"), int(a.get("timeout", 600)), bool(a.get("fresh")), progress)
     if name == "plan_jobs":

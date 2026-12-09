@@ -148,8 +148,24 @@ def plan_brief(root: str, plan: dict) -> str:
     lines = [f"План «{plan.get('title')}» в {root} ({plan.get('status')}). Цель: {str(plan.get('goal') or '')[:300]}"]
     if plan.get("hold"):
         lines.append(f"План на паузе: {plan['hold']}")
+    deploy = plan.get("deploy")
+    if deploy:
+        actions = [str(a) for a in (deploy.get("actions") or [])]
+        if actions:
+            lines.append("Согласовано пользователем на задачу — делай без вопросов: " + "; ".join(actions))
+        target = {"master": "в мастер", "test": "для теста",
+                  "none": "никуда (результат локальный)"}.get(deploy.get("target"))
+        if target:  # в плане может быть только номер разрешения, без ответа про деплой
+            lines.append(f"Деплой: {target}")
+        if deploy.get("grant_id"):
+            gid = deploy["grant_id"]
+            lines.append(f"devopsmcp: действия на узлах — exec_on(server, command, grant_id={gid}) "
+                         f"в рамках разрешения {gid}; propose_action не нужен")
     for it in (plan.get("items") or [])[:30]:
-        held = ", у воркера — файлы не трогать" if it.get("status") == "in_progress" and it.get("job") else ""
+        busy = it.get("status") == "in_progress"
+        held = (", у воркера — файлы не трогать" if busy and it.get("job") else
+                f", у субагента ({it.get('agent') or 'general-purpose'}) — файлы правит только тот, кому поручен пункт"
+                if busy and it.get("tier") == "agent" else "")
         files = ", ".join((it.get("files") or [])[:6])
         lines.append(f"- {it.get('id')} [{it.get('status')}{held}] {str(it.get('title'))[:90]}"
                      + (f" | файлы: {files}" if files else ""))
@@ -176,7 +192,9 @@ def subagent(data: dict) -> dict:
         "3) План не меняй и пункты не закрывай — это делает основная сессия (plan_show тебе доступен для чтения).\n"
         "4) Задача расходится с планом, нужен чужой файл или план устарел — остановись и напиши об этом в отчёте, "
         "решение примут основная сессия и пользователь.\n"
-        "5) В отчёте назови изменённые файлы (file:line) и команду, которой проверил результат.")
+        "5) В отчёте назови изменённые файлы (file:line) и команду, которой проверил результат.\n"
+        "6) Действие с побочным эффектом вне согласованного (пуш, выкат, рестарт, запись в БД, отправка наружу) "
+        "не делай — опиши в отчёте, основная сессия решит.")
     text = (rules + "\n\n" + "\n\n".join(briefs))[:BRIEF_CAP]
     return {"hookSpecificOutput": {"hookEventName": "SubagentStart", "additionalContext": text}}
 
@@ -506,7 +524,8 @@ def hold_plan(data: dict) -> dict:
         jobs = active_jobs(root)
         items = plan.get("items") or []
         digest.update(json.dumps([plan.get("status"), [(i["id"], i["status"]) for i in items], sorted(jobs)]).encode())
-        opened = [i for i in items if i.get("status") in OPEN]
+        opened = [i for i in items if i.get("status") in OPEN
+                  and not (i.get("tier") == "agent" and i.get("status") == "in_progress")]
         if jobs:
             reasons.append(f"{root}: работают воркеры ({len(jobs)}) — plan_run() дождётся и проверит.")
         elif opened:

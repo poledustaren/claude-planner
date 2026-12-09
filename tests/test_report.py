@@ -273,6 +273,14 @@ class RenderTests(unittest.TestCase):
         self.assertNotIn("<details", out)
         self.assertNotIn("Приёмка", out)
 
+    def test_consent_in_meta(self):
+        out = report.render({"deploy": {"target": "none", "actions": ["страница в вики <Outline>", "задача в Plane"],
+                                        "grant_id": 42}})
+        self.assertIn("Деплой: никуда (результат локальный)", out)
+        self.assertIn("Согласовано: страница в вики &lt;Outline&gt;; задача в Plane", out)
+        self.assertIn("Разрешение devopsmcp: 42", out)
+        self.assertNotIn("Согласовано", report.render({"deploy": {"target": "master"}}))
+
     def test_empty_inputs(self):
         for data in ({}, None, {"items": None, "other_files": None, "deploy": None, "review": None,
                                 "docs": None, "plane": None},

@@ -425,9 +425,14 @@ def render(data):
     if d.get("branch"):
         meta.append(f'<span>Ветка: <code>{_e(d["branch"])}</code></span>')
     deploy = d.get("deploy") or {}
-    if deploy.get("target") in ("master", "test"):
-        text = "Деплой: в мастер" if deploy["target"] == "master" else "Деплой: для теста"
-        meta.append(f'<span title="{_e(deploy.get("quote"))}">{text}</span>')
+    targets = {"master": "в мастер", "test": "для теста", "none": "никуда (результат локальный)"}
+    if deploy.get("target") in targets:
+        meta.append(f'<span title="{_e(deploy.get("quote"))}">Деплой: {targets[deploy["target"]]}</span>')
+    actions = [a for a in deploy.get("actions") or [] if isinstance(a, str)]
+    if actions:
+        meta.append(f'<span>Согласовано: {_e("; ".join(actions))}</span>')
+    if deploy.get("grant_id"):
+        meta.append(f'<span>Разрешение devopsmcp: {_e(deploy["grant_id"])}</span>')
     plane = d.get("plane") or {}
     if plane.get("key") or plane.get("url"):
         meta.append(f'<span>Plane: {_link(plane.get("url"), plane.get("key"))}</span>')

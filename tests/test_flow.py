@@ -165,13 +165,14 @@ class Workers(ProjectCase):
         self.assertIn("План создан", self.init([item()]))
 
     def test_parallel_limit(self):
-        self.scenario({"items": {str(n): {"first": [["sleep", 5]]} for n in range(1, 6)}})
-        for n in range(1, 6):
+        n_items = workers.MAX_PARALLEL + 1
+        self.scenario({"items": {str(n): {"first": [["sleep", 5]]} for n in range(1, n_items + 1)}})
+        for n in range(1, n_items + 1):
             self.write(f"f{n}.py", "x = 1\n")
-        self.init([code(files=[f"f{n}.py"], verify=[f"python3 f{n}.py"]) for n in range(1, 6)], review=False)
+        self.init([code(files=[f"f{n}.py"], verify=[f"python3 f{n}.py"]) for n in range(1, n_items + 1)], review=False)
         out = flow.run(self.dir, wait=False)
-        self.assertIn("предел 4", out)
-        self.assertEqual(len(workers.active_jobs(self.dir)), 4)
+        self.assertIn(f"предел {workers.MAX_PARALLEL}", out)
+        self.assertEqual(len(workers.active_jobs(self.dir)), workers.MAX_PARALLEL)
 
 
 class Review(ProjectCase):

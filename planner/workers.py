@@ -3,6 +3,7 @@
 Воркер стартует без пользовательских настроек, MCP и CLAUDE.md (≈5k токенов контекста
 вместо ≈47k у обычного субагента). Тир задаёт модель, effort и права:
 scout — Haiku, только чтение; code-mini — Haiku с правкой (механика); code-low/code/code-high — Sonnet с правкой;
+code-max — Opus с правкой для самых сложных пунктов;
 review — приёмщик; docs — Haiku, пишет страницу документации.
 Каждый запуск — каталог <root>/.cplan/jobs/<job_id>/ с job.json и stream.jsonl.
 """
@@ -23,7 +24,7 @@ import uuid
 from . import core
 
 CONFIG_FILE = "~/.config/claude-planner/config.json"
-MAX_PARALLEL = 4
+MAX_PARALLEL = 6
 MAX_FIX_ROUNDS = 1
 DEFAULT_TIERS = {
     "scout": {"model": "haiku", "effort": None, "mode": "read", "timeout": 300, "budget": 0.25},
@@ -31,6 +32,7 @@ DEFAULT_TIERS = {
     "code-low": {"model": "sonnet", "effort": "low", "mode": "edit", "timeout": 900, "budget": 0.60},
     "code": {"model": "sonnet", "effort": "medium", "mode": "edit", "timeout": 1500, "budget": 1.50},
     "code-high": {"model": "sonnet", "effort": "high", "mode": "edit", "timeout": 2400, "budget": 3.00},
+    "code-max": {"model": "opus", "effort": "medium", "mode": "edit", "timeout": 2400, "budget": 5.00},
     "review": {"model": "opus", "effort": "medium", "mode": "read", "timeout": 900, "budget": 1.50},
     "docs": {"model": "haiku", "effort": None, "mode": "read", "timeout": 600, "budget": 0.30},
 }
@@ -138,6 +140,15 @@ REVIEW_SCHEMA = {
                            "fix": {"type": "string"}}}},
     },
 }
+
+
+def max_parallel() -> int:
+    try:
+        with open(os.path.expanduser(CONFIG_FILE), encoding="utf-8") as fh:
+            value = json.load(fh).get("max_parallel")
+    except (OSError, ValueError, AttributeError):
+        return MAX_PARALLEL
+    return value if isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 12 else MAX_PARALLEL
 
 
 def tiers() -> dict:
@@ -288,7 +299,8 @@ def item_prompt(plan: dict, item: dict) -> str:
     target = (plan.get("deploy") or {}).get("target")
     if target:
         parts.append("Деплой: для теста — в master/main не сливать и не пушить." if target == "test"
-                     else "Деплой: в мастер.")
+                     else "Деплой: никуда — результат остаётся локальным, ничего не коммить и не пушить."
+                     if target == "none" else "Деплой: в мастер.")
     from . import graph
     users = graph.links(root, core.file_paths(item))
     if users:
@@ -463,8 +475,9 @@ def spawn(root: str, kind: str, tier: str, tag: str, prompt: str, system: str, i
           schema: dict | None = None, resume_session: str | None = None, max_fix: int = MAX_FIX_ROUNDS,
           on_created=None) -> dict:
     running = active_jobs(root)
-    if len(running) >= MAX_PARALLEL:
-        raise core.PlanError(f"Уже работает {len(running)} воркеров (предел {MAX_PARALLEL}). Дождись: plan_jobs(wait=true).")
+    limit = max_parallel()
+    if len(running) >= limit:
+        raise core.PlanError(f"Уже работает {len(running)} воркеров (предел {limit}). Дождись: plan_jobs(wait=true).")
     job_id = f"{re.sub(r'[^A-Za-z0-9_.-]', '-', tag)[:24]}-{time.strftime('%H%M%S')}-{uuid.uuid4().hex[:4]}"
     job = {"id": job_id, "root": root, "kind": kind, "tier": tier, "item_id": item_id, "status": "QUEUED",
            "session_id": resume_session or str(uuid.uuid4()), "resume": bool(resume_session),

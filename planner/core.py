@@ -26,11 +26,16 @@ from . import report
 DIR = ".cplan"
 CLOSED = ("done", "skipped")
 OPEN = ("todo", "in_progress", "failed")
-WORKER_TIERS = ("code-mini", "code-low", "code", "code-high")
+WORKER_TIERS = ("code-mini", "code-low", "code", "code-high", "code-max")
 ESCALATE = {"code-mini": "code-low", "code-low": "code"}  # младшая модель не прошла проверки — пункт сам уходит ярусом выше
-TIERS = ("main",) + WORKER_TIERS
+# agent — пункт делает встроенный субагент Claude Code (MCP, браузер, узлы): plan_run выдаёт задание, оркестратор
+# запускает субагентов одним сообщением в фоне и закрывает пункт plan_verify после отчёта.
+TIERS = ("main", "agent") + WORKER_TIERS
+PARALLEL_TIERS = ("agent",) + WORKER_TIERS  # исполнители, которые идут параллельно с оркестратором
+DEFAULT_AGENT = "general-purpose"
 TIER_ALIASES = {"mini": "code-mini", "haiku": "code-mini", "low": "code-low", "mid": "code", "medium": "code", "high": "code-high",
-                "sonnet": "code", "self": "main", "orchestrator": "main"}
+                "sonnet": "code", "opus": "code-max", "max": "code-max", "subagent": "agent",
+                "self": "main", "orchestrator": "main"}
 REVIEW_MIN = 4          # план от стольких пунктов по умолчанию идёт через приёмку и в трекер
 MAX_REVIEW_ROUNDS = 3   # дальше — только решение пользователя
 MAX_ITEMS = 40
@@ -335,7 +340,8 @@ def normalize_tier(value, where: str) -> str:
     if tier not in TIERS:
         raise PlanError(f"{where}: tier {value!r} не существует. Допустимо: {', '.join(TIERS)} "
                         "(main — делает оркестратор; code-mini — воркер Haiku для механики; code-low/code/code-high — воркер "
-                        "Sonnet с effort low/medium/high). "
+                        "Sonnet с effort low/medium/high; code-max — воркер Opus, уровень основной сессии; agent — "
+                        "встроенный субагент с MCP, браузером и узлами). "
                         "Разведка — не пункт плана, а plan_scout до планирования.")
     return tier
 
@@ -418,9 +424,14 @@ def build_item(raw, item_id: str, root: str) -> dict:
     context = raw.get("context", raw.get("description")) or ""
     if not isinstance(context, str):
         raise PlanError(f"{where}: context — строка (ориентиры file:L1-L2, символы, ограничения).")
+    agent = raw.get("agent")
+    if agent not in (None, "") and (tier != "agent" or not isinstance(agent, str) or not re.fullmatch(r"[\w:.-]{2,60}", agent.strip())):
+        raise PlanError(f"{where}: agent — subagent_type встроенного субагента (general-purpose, designer, "
+                        "infra-operator…), только для tier agent.")
     return {"id": item_id, "title": title.strip(), "acceptance": acceptance.strip(), "verify": checks,
             "tier": tier, "files": files, "depends_on": [str(d).strip() for d in deps],
-            "context": context.strip(), "status": "todo", "evidence": [], **({"light": light} if light else {})}
+            "context": context.strip(), "status": "todo", "evidence": [], **({"light": light} if light else {}),
+            **({"agent": (agent or "").strip() or DEFAULT_AGENT} if tier == "agent" else {})}
 
 
 def compute_waves(items: list) -> dict[str, int]:
@@ -472,7 +483,7 @@ def advice(plan: dict) -> list[str]:
     notes = []
     items = plan["items"]
     checked_mains = [i for i in items if i["tier"] == "main" and not i.get("light")]
-    heavy_crew = [i for i in items if i["tier"] in WORKER_TIERS and not i.get("light")]
+    heavy_crew = [i for i in items if i["tier"] in PARALLEL_TIERS and not i.get("light")]
     waves = compute_waves(items) if items else {}
     checked_main_ids = {i["id"] for i in checked_mains}
     indep_mains = [i for i in checked_mains if not (set(i.get("depends_on") or []) & checked_main_ids)]
@@ -480,10 +491,12 @@ def advice(plan: dict) -> list[str]:
         notes.append(f"ПРЕДУПРЕЖДЕНИЕ ПО ДЕЛЕГИРОВАНИЮ: все {len(checked_mains)} проверяемых пунктов "
                      f"({len(indep_mains)} независимых) назначены на main без единого воркера — "
                      "перенеси независимые пункты на code-low/code через "
-                     "plan_update(update=[{id, tier: 'code-low', files: [...]}]).")
+                     "plan_update(update=[{id, tier: 'code-low', files: [...]}]); держишь на main ради качества — "
+                     "code-max (Opus, уровень основной сессии); нужны MCP, браузер или узлы — agent (субагент).")
     elif len(items) >= REVIEW_MIN and len(checked_mains) * 2 > len(items):
         notes.append(f"{len(checked_mains)} из {len(items)} пунктов на main: независимые пункты дешевле отдать "
-                     "code-mini/code-low/code (Haiku/Sonnet), себе оставь общие файлы и рискованное.")
+                     "code-mini/code-low/code (Haiku/Sonnet), а те, что держишь ради качества, — code-max (Opus) или "
+                     "agent (субагент с MCP и узлами): они идут параллельно. Себе оставь общие файлы и последовательное.")
     elif len(checked_mains) >= 2:
         by_wave: dict[int, list] = {}
         for m in checked_mains:
@@ -495,8 +508,14 @@ def advice(plan: dict) -> list[str]:
                 if not any(sets[a] & sets[b] for a in range(len(sets)) for b in range(a + 1, len(sets))):
                     ids = ", ".join(m["id"] for m in wave_items)
                     notes.append(f"Пункты main {ids} в одной волне правят разные файлы — их быстрее и дешевле "
-                                 "отдать параллельным воркерам (code-mini/code-low/code).")
+                                 "отдать параллельным воркерам (code-mini/code-low/code; ради качества — code-max, "
+                                 "с MCP и узлами — agent).")
                     break
+    blind = [i["id"] for i in items if i["tier"] in ("code-max", "agent") and i["status"] in OPEN
+             and len(i.get("context") or "") < 40]
+    if blind:
+        notes.append(f"Пункты {', '.join(blind)} (code-max/agent) почти без context: исполнитель не видит разговор. "
+                     "Передай решения, ограничения и ориентиры file:L1-L2 — иначе параллельность купишь ценой качества.")
     highs = [i["id"] for i in items if i["tier"] == "code-high" and i["status"] in OPEN]
     if len(highs) >= 2:
         notes.append(f"Сразу {len(highs)} пунктов на code-high ({', '.join(highs)}): code-high в ~15× дороже "
@@ -505,7 +524,7 @@ def advice(plan: dict) -> list[str]:
     if weak:
         notes.append(f"Пункты {', '.join(weak)} проверяются только наличием файла — это слабое доказательство.")
     todo = [i for i in items if i["status"] in OPEN]
-    crew = [i for i in todo if i["tier"] in WORKER_TIERS]
+    crew = [i for i in todo if i["tier"] in PARALLEL_TIERS]
     if len(crew) >= 3 and len({waves[i["id"]] for i in crew}) == len(crew):
         notes.append(f"Все {len(crew)} пунктов воркеров идут строго по очереди. depends_on нужен только там, где "
                      "пункт использует результат другого: независимые пункты с разными файлами стартуют параллельно.")
@@ -551,7 +570,7 @@ def git_head(root: str) -> str:
 
 
 def init(root: str, title: str, goal: str, items, review="auto", track="auto", refine: bool = False,
-         docs="auto", deploy=None, deploy_quote=None) -> dict:
+         docs="auto", deploy=None, deploy_quote=None, actions=None, grant_id=None) -> dict:
     if not isinstance(title, str) or len(title.strip()) < 3:
         raise PlanError("title обязателен.")
     if not isinstance(goal, str) or len(goal.strip()) < 10:
@@ -579,9 +598,10 @@ def init(root: str, title: str, goal: str, items, review="auto", track="auto", r
                 "review_mode": review, "track": track, "docs": {"mode": docs, "published": []},
                 "items": [], "history": []}
         _append_items(plan, items, root)
-        found = resolve_deploy(deploy, deploy_quote, None, any(not i.get("light") for i in plan["items"]))
-        if found:
-            plan["deploy"] = found
+        grant = {"grant_id": normalize_grant(grant_id)} if grant_id not in (None, "") else None
+        found = resolve_deploy(deploy, deploy_quote, grant, any(not i.get("light") for i in plan["items"]), actions)
+        if found or grant:
+            plan["deploy"] = found or grant
         # Архив — когда новый план уже собран: отказ (нет ответа о деплое, негодный пункт) не плодит копии старого.
         if old:
             stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -592,9 +612,14 @@ def init(root: str, title: str, goal: str, items, review="auto", track="auto", r
     return plan
 
 
-DEPLOY = {"master": "в мастер", "test": "для теста"}
-DEPLOY_ASK = ("Не сказано, куда деплоим. Спроси пользователя сейчас одним вопросом: «Куда деплоим — в мастер или для "
-              "теста?» — и повтори вызов с deploy=\"master\" или \"test\" и deploy_quote — его ответом дословно.")
+DEPLOY = {"master": "в мастер", "test": "для теста", "none": "никуда (результат локальный)"}
+DEPLOY_ASK = ("Не сказано, куда идёт результат. Спроси пользователя сейчас — один вопрос на всю задачу "
+              "(AskUserQuestion), чтобы дальше не останавливаться: «Куда деплоим — в мастер или для теста?», и в каждом "
+              "варианте перечисли действия с побочным эффектом, которые понадобятся (коммит, пуш, мерж, выкат, рестарт, "
+              "запись в БД или на узлы, отправка наружу). Повтори вызов с deploy=\"master\" или \"test\", "
+              "deploy_quote — его ответом дословно, actions=[…] — эти действия. Результат никуда не уходит (отчёт, "
+              "презентация, локальный скрипт, ни коммита, ни пуша) — deploy=\"none\", без вопроса.")
+MAX_ACTIONS = 20
 _DEPLOY_SIGNAL_RE = re.compile(
     r"(?i)(?:мастер|master|main|тест|test|стенд|stage|staging|prod|прод|депло|deploy|релиз|release|"
     r"выкат|ветк|branch|dev|препрод|preprod|слив|мерж|merge|локальн|local|боев|продакш)"
@@ -614,23 +639,76 @@ def _strip_recommended(q: str) -> str:
     return _REC_SUFFIX_RE.sub("", q).strip()
 
 
-def resolve_deploy(deploy, deploy_quote, current, needed: bool) -> dict | None:
-    """Новое значение plan["deploy"] или None, если менять не нужно. needed — правка добавила проверяемые пункты."""
+def normalize_actions(raw) -> list[str]:
+    """Действия с побочным эффектом, на которые пользователь дал согласие: по строке на действие, с местом."""
+    if raw in (None, "", []):
+        return []
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, list) or not all(isinstance(a, str) and len(a.strip()) >= 3 for a in raw):
+        raise PlanError("actions: список действий с побочным эффектом, на которые согласился пользователь, — по строке "
+                        "на действие и с местом: «git push origin main (wellsoft-w)», «рестарт brief-service на vidak».")
+    out = list(dict.fromkeys(a.strip()[:200] for a in raw))
+    if len(out) > MAX_ACTIONS:
+        raise PlanError(f"actions: не больше {MAX_ACTIONS} действий — объедини однотипные.")
+    return out
+
+
+def _hub_deploy() -> dict | None:
+    env = os.environ.get("HUB2_DEPLOY")
+    return {"target": env, "quote": "выбрано при постановке задачи в Agent Hub", "source": "hub"} if env in DEPLOY else None
+
+
+def resolve_deploy(deploy, deploy_quote, current, needed: bool, actions=None) -> dict | None:
+    """Новое значение plan["deploy"] — согласия на задачу — или None, если менять не нужно.
+
+    needed — в плане появились проверяемые пункты. actions — действия с побочным эффектом из ответа пользователя:
+    вместе с deploy задают список заново (новый ответ — новое согласие), без deploy дописываются к текущему.
+    """
+    acts = normalize_actions(actions)
+    cur = dict(current or {})
     if deploy not in (None, ""):
         if deploy not in DEPLOY:
-            raise PlanError("deploy: допустимо \"master\" (в мастер) или \"test\" (для теста).")
+            raise PlanError("deploy: \"master\" (в мастер), \"test\" (для теста) или \"none\" (никуда: результат "
+                            "локальный).")
         q = deploy_quote.strip() if isinstance(deploy_quote, str) else ""
-        q_clean = _strip_recommended(q)
-        if len(q_clean) < 2 or _FILLER_QUOTE_RE.fullmatch(q_clean) or not _DEPLOY_SIGNAL_RE.search(q_clean):
-            raise PlanError("deploy_quote: приведи дословный ответ пользователя про деплой "
-                            "(мастер/тест/стенд/ветка/прод), а не общую фразу вроде «давай»/«ок»/«исправь сам».")
-        return {"target": deploy, "quote": q[:300], "source": "user"}
-    if current or not needed:
+        if deploy == "none":
+            if acts:
+                q = approval_quote(q, "Согласие на действия (actions)")
+            found = {"target": "none", "quote": q[:300] or "результат локальный", "source": "user" if q else "model"}
+        else:
+            q_clean = _strip_recommended(q)
+            if len(q_clean) < 2 or _FILLER_QUOTE_RE.fullmatch(q_clean) or not _DEPLOY_SIGNAL_RE.search(q_clean):
+                raise PlanError("deploy_quote: приведи дословный ответ пользователя про деплой "
+                                "(мастер/тест/стенд/ветка/прод), а не общую фразу вроде «давай»/«ок»/«исправь сам».")
+            found = {"target": deploy, "quote": q[:300], "source": "user"}
+        if acts:
+            found["actions"] = acts
+        if cur.get("grant_id"):
+            found["grant_id"] = cur["grant_id"]
+        return found
+    if acts:
+        base = cur if cur.get("target") else {**(_hub_deploy() or {}), **cur}
+        if not base.get("target"):
+            raise PlanError("actions передаются вместе с deploy — согласие на задачу одно. " + DEPLOY_ASK)
+        approval_quote(deploy_quote, "Добавить действия в согласие на задачу")
+        return {**base, "actions": list(dict.fromkeys([*(base.get("actions") or []), *acts]))[:MAX_ACTIONS]}
+    if cur.get("target") or not needed:
         return None
-    env = os.environ.get("HUB2_DEPLOY")
-    if env in DEPLOY:
-        return {"target": env, "quote": "выбрано при постановке задачи в Agent Hub", "source": "hub"}
+    hub_found = _hub_deploy()
+    if hub_found:
+        return {**hub_found, **({"grant_id": cur["grant_id"]} if cur.get("grant_id") else {})}
     raise PlanError(DEPLOY_ASK)
+
+
+def normalize_grant(raw) -> int:
+    try:
+        gid = int(raw)
+    except (TypeError, ValueError):
+        gid = 0
+    if gid <= 0 or isinstance(raw, bool):
+        raise PlanError("grant_id: номер разрешения devopsmcp на задачу (целое > 0) — из ответа grant_propose.")
+    return gid
 
 
 def approval_quote(user_approval, what: str) -> str:
@@ -644,11 +722,12 @@ def approval_quote(user_approval, what: str) -> str:
 
 
 def update(root: str, add=None, changes=None, hold=None, title=None, goal=None, remove=None,
-           user_approval=None, branch=None, deploy=None, deploy_quote=None) -> dict:
+           user_approval=None, branch=None, deploy=None, deploy_quote=None, actions=None, grant_id=None) -> dict:
     if (not add and not changes and not remove and hold is None and title is None and goal is None and branch is None
-            and deploy in (None, "")):
+            and deploy in (None, "") and not actions and grant_id in (None, "")):
         raise PlanError("Нечего менять: передай add (новые пункты), update (правки пунктов), remove (удалить "
-                        "пункты), title, goal или hold.")
+                        "пункты), title, goal, hold, actions или grant_id.")
+    grant = normalize_grant(grant_id) if grant_id not in (None, "") else None
     if title is not None and (not isinstance(title, str) or len(title.strip()) < 3):
         raise PlanError("title: новое название плана (≥ 3 символов).")
     if goal is not None and (not isinstance(goal, str) or len(goal.strip()) < 10):
@@ -695,13 +774,16 @@ def update(root: str, add=None, changes=None, hold=None, title=None, goal=None, 
                 raise PlanError(f"Пункт {it['id']} сейчас у воркера. Останови: plan_worker(action=kill|steer).")
             merged = {**{k: it[k] for k in ("title", "acceptance", "verify", "tier", "files", "depends_on", "context")},
                       "light": it.get("light"), **{k: v for k, v in ch.items() if k not in ("id", "reopen")}}
+            if "tier" not in ch and "agent" not in ch:
+                merged["agent"] = it.get("agent")  # тип субагента переживает правку пункта, но не смену тира
             if ch.get("verify") and "light" not in ch:
                 merged["light"] = None  # пункту дали проверку — он больше не light
             fresh = build_item(merged, it["id"], root)
             it.update({k: fresh[k] for k in ("title", "acceptance", "verify", "tier", "files", "depends_on", "context")})
-            it.pop("light", None)
-            if fresh.get("light"):
-                it["light"] = fresh["light"]
+            for key in ("light", "agent"):
+                it.pop(key, None)
+                if fresh.get(key):
+                    it[key] = fresh[key]
             if ch.get("reopen"):
                 it["status"] = "todo"
                 for key in ("closed_at", "manual", "skip"):
@@ -711,11 +793,16 @@ def update(root: str, add=None, changes=None, hold=None, title=None, goal=None, 
             for it in _append_items(plan, add, root):
                 event(plan, "add", it["id"])
         compute_waves(plan["items"])
+        if grant:
+            plan["deploy"] = {**(plan.get("deploy") or {}), "grant_id": grant}
+            event(plan, "grant", note=f"разрешение devopsmcp {grant}")
         found = resolve_deploy(deploy, deploy_quote, plan.get("deploy"),
-                               not had_checked and any(not i.get("light") for i in plan["items"]))
+                               not had_checked and any(not i.get("light") for i in plan["items"]), actions)
         if found:
             plan["deploy"] = found
-            event(plan, "deploy", note=f"{found['target']} | {found['quote']}")
+            acts = "; ".join(found.get("actions") or [])
+            quote = deploy_quote.strip()[:300] if isinstance(deploy_quote, str) and deploy_quote.strip() else found["quote"]
+            event(plan, "deploy", note=f"{found['target']} | {quote}" + (f" | согласовано: {acts}" if acts else ""))
         if hold is not None:
             plan["hold"] = str(hold).strip()[:300] or None
             event(plan, "hold", note=plan["hold"] or "снят")
@@ -1251,8 +1338,22 @@ def status_line(plan: dict) -> str:
 
 
 def deploy_lines(plan: dict) -> list[str]:
-    target = (plan.get("deploy") or {}).get("target")
-    return [f"Деплой: {DEPLOY[target]}"] if target in DEPLOY else []
+    d = plan.get("deploy") or {}
+    lines = [f"Деплой: {DEPLOY[d['target']]}"] if d.get("target") in DEPLOY else []
+    if d.get("actions"):
+        lines.append("Согласовано на задачу (делать без переспроса): " + "; ".join(d["actions"]))
+    if d.get("grant_id"):
+        lines.append(f"Разрешение devopsmcp на задачу: {d['grant_id']} — exec_on(server, command, grant_id={d['grant_id']})")
+    return lines
+
+
+def consent_reminder(plan: dict) -> str:
+    """Что напомнить модели, когда она ставит паузу: согласованное не переспрашивают."""
+    acts = (plan.get("deploy") or {}).get("actions") or []
+    head = (f"Согласовано на задачу: {'; '.join(acts)} — пауза ради этого не нужна: сними её (hold=\"\") и делай. "
+            if acts else "")
+    return (head + "Посреди задачи спрашивают только: действие вне согласованного, которое выкатывает на прод или из "
+            "стоп-листа; развилку с риском потери данных; нет доступа. Всё остальное решай сам по рекомендуемому варианту.")
 
 
 def render(plan: dict) -> str:
